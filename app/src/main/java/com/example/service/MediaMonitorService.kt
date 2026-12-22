@@ -1,0 +1,951 @@
+package com.example.service
+
+import android.app.Notification
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
+import android.media.MediaMetadata
+import android.media.audiofx.AudioEffect
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import android.util.Log
+import androidx.core.content.ContextCompat
+import com.example.ai.GeminiTrackClassifier
+import com.example.data.local.AppDatabase
+import com.example.data.local.HardwareProfileEntity
+import com.example.data.local.UserPreferencesRepository
+import com.example.data.local.UserSettings
+import com.example.data.model.DecisionSource
+import com.example.data.model.EqCategory
+import com.example.data.model.HardwareProfileIds
+import com.example.data.model.normalizeSongKey
+import com.example.data.model.parseBandsCsv
+import com.example.data.repository.BassAiRepository
+import com.example.dsp.AudioDspManager
+import com.example.dsp.AudioSessionReceiver
+import com.example.dsp.AudioTransportType
+import com.example.dsp.AudioVisualizerEngine
+import com.example.dsp.BluetoothAudioDetector
+import com.example.dsp.ConnectedAudioDevice
+import com.example.dsp.DspTargetProfile
+import com.example.dsp.DspTelemetry
+import com.example.dsp.LoudnessState
+import com.example.dsp.SpectrumMeterState
+import com.example.dsp.VolumeLoudnessMonitor
+import com.example.widget.BassAiAppWidgetProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+
+private const val TAG = "MediaMonitorService"
+
+data class LiveEngineState(
+    val detectedAppPackage: String? = null,
+    val detectedAppLabel: String = "Sin sesión activa",
+    val activeAudioSessionId: Int = -1,
+    val isGlobalFallbackActive: Boolean = false,
+    val connectedDevice: ConnectedAudioDevice = ConnectedAudioDevice(),
+    val activeHardwareProfile: HardwareProfileEntity? = null,
+    val currentTrackTitle: String = "",
+    val currentTrackArtist: String = "",
+    val albumArtBitmap: Bitmap? = null,
+    val decisionSource: DecisionSource = DecisionSource.MANUAL_PRESET,
+    val activeProfileLabel: String = "Bajos Extremos",
+    val activeCategory: EqCategory? = null,
+    val decisionReason: String = "Activa el acceso a notificaciones para detectar Spotify y YouTube automáticamente.",
+    val currentUserBandsDb: List<Float> = listOf(7.0f, 6.0f, 3.2f, 0.4f, -1.2f, -0.4f, 0.8f, 1.5f, 1.2f, 0.8f),
+    val currentPreAmpOffsetDb: Float = 0f,
+    val isAnalyzingAi: Boolean = false,
+    val aiErrorMessage: String? = null,
+    val isOnline: Boolean = false,
+    val isNotificationAccessGranted: Boolean = false,
+    val isServiceRunning: Boolean = false
+)
+
+/**
+ * Process-wide hub coordinating AudioDspManager, BluetoothAudioDetector,
+ * AudioSessionReceiver, MediaMonitorService (NotificationListenerService + MediaSessionManager),
+ * Room cache, and Firebase AI Logic.
+ */
+object BassAiEngineHub {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var initialized = false
+
+    private lateinit var appContext: Context
+    lateinit var repository: BassAiRepository
+        private set
+    lateinit var preferencesRepository: UserPreferencesRepository
+        private set
+    lateinit var dspManager: AudioDspManager
+        private set
+    lateinit var visualizerEngine: AudioVisualizerEngine
+        private set
+    lateinit var bluetoothDetector: BluetoothAudioDetector
+        private set
+    lateinit var loudnessMonitor: VolumeLoudnessMonitor
+        private set
+    lateinit var decisionEngine: HybridDecisionEngine
+        private set
+
+    private val _liveState = MutableStateFlow(LiveEngineState())
+    val liveState: StateFlow<LiveEngineState> = _liveState.asStateFlow()
+
+    val dspTelemetry: StateFlow<DspTelemetry>
+        get() = dspManager.telemetry
+
+    val spectrumState: StateFlow<SpectrumMeterState>
+        get() = visualizerEngine.state
+
+    @Volatile
+    var latestSettings: UserSettings = UserSettings()
+        private set
+
+    @Volatile
+    private var latestLoudness: LoudnessState = LoudnessState()
+
+    private var hardwareProfilesCache: List<HardwareProfileEntity> = emptyList()
+    private val openAppSessions = LinkedHashMap<Int, String>() // sessionId -> packageName
+    private var lastAutoProcessedTrackKey: String? = null
+    private val processSessionReceiver = AudioSessionReceiver()
+    private var processReceiverRegistered = false
+    private var playbackCallbackRegistered = false
+
+    private val audioPlaybackCallback = object : AudioManager.AudioPlaybackCallback() {
+        override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+            val mediaActive = configs.orEmpty().any { cfg ->
+                cfg.audioAttributes.usage == AudioAttributes.USAGE_MEDIA
+            }
+            if (mediaActive) {
+                scope.launch {
+                    ensureSessionContinuityOnPlaybackChange()
+                }
+            }
+        }
+    }
+
+    fun ensureInitialized(context: Context) {
+        if (initialized) return
+        synchronized(this) {
+            if (initialized) return
+            appContext = context.applicationContext
+            val db = AppDatabase.getInstance(appContext)
+            repository = BassAiRepository(db)
+            preferencesRepository = UserPreferencesRepository(appContext)
+            dspManager = AudioDspManager()
+            visualizerEngine = AudioVisualizerEngine(appContext)
+            bluetoothDetector = BluetoothAudioDetector(appContext)
+            loudnessMonitor = VolumeLoudnessMonitor(appContext)
+            decisionEngine = HybridDecisionEngine(
+                context = appContext,
+                repository = repository,
+                geminiClassifier = GeminiTrackClassifier()
+            )
+            registerProcessAudioReceiver()
+            registerAudioPlaybackCallback()
+            initialized = true
+            startObservers()
+        }
+    }
+
+    private fun registerAudioPlaybackCallback() {
+        if (playbackCallbackRegistered) return
+        try {
+            val am = appContext.getSystemService(AudioManager::class.java)
+            am?.registerAudioPlaybackCallback(audioPlaybackCallback, Handler(Looper.getMainLooper()))
+            playbackCallbackRegistered = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed registering AudioPlaybackCallback", e)
+        }
+    }
+
+    private fun registerProcessAudioReceiver() {
+        if (processReceiverRegistered) return
+        try {
+            val filter = IntentFilter().apply {
+                addAction(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
+                addAction(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION)
+                addAction("com.spotify.music.metadatachanged")
+                addAction("com.android.music.metadatachanged")
+            }
+            ContextCompat.registerReceiver(
+                appContext,
+                processSessionReceiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED
+            )
+            processReceiverRegistered = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Error registering process AudioSessionReceiver", e)
+        }
+    }
+
+    private fun startObservers() {
+        scope.launch {
+            repository.ensureSeeded()
+            hardwareProfilesCache = repository.getAllHardwareProfiles()
+            bluetoothDetector.updateHardwareProfiles(hardwareProfilesCache)
+            bluetoothDetector.start()
+            loudnessMonitor.start()
+
+            val favorite = repository.getFavoriteDefaultPreset()
+            val hasNotifAccess = MediaMonitorService.isNotificationListenerEnabled(appContext)
+            _liveState.value = _liveState.value.copy(
+                activeProfileLabel = favorite?.name ?: _liveState.value.activeProfileLabel,
+                currentUserBandsDb = favorite?.bandsCsv?.parseBandsCsv() ?: _liveState.value.currentUserBandsDb,
+                currentPreAmpOffsetDb = favorite?.preAmpOffsetDb ?: 0f,
+                isOnline = decisionEngine.isInternetAvailable(),
+                isNotificationAccessGranted = hasNotifAccess,
+                decisionReason = if (hasNotifAccess) {
+                    "Escuchando sesiones de Spotify y YouTube en tiempo real."
+                } else {
+                    "Activa el acceso a notificaciones para detectar canciones automáticamente."
+                }
+            )
+            recomputeHardwareAndDsp(smooth = false)
+        }
+
+        scope.launch {
+            preferencesRepository.settingsFlow.collect { settings ->
+                latestSettings = settings
+                dspManager.setEnabled(settings.dspEnabled)
+                refreshSessionAttachment()
+                recomputeHardwareAndDsp(smooth = true)
+                BassAiTileService.requestTileUpdate(appContext)
+                BassAiAppWidgetProvider.requestWidgetUpdate(appContext)
+            }
+        }
+
+        scope.launch {
+            dspManager.telemetry.collect { telemetry ->
+                visualizerEngine.updateDspContext(
+                    appliedBandsDb = telemetry.appliedBandsDb,
+                    inputGainDb = telemetry.inputGainDb,
+                    limiterEnabled = latestSettings.limiterEnabled,
+                    dspEffectiveOn = telemetry.isEnabled && !telemetry.isMomentaryBypassed
+                )
+            }
+        }
+
+        scope.launch {
+            loudnessMonitor.state.collect { loudness ->
+                latestLoudness = loudness
+                recomputeHardwareAndDsp(smooth = false)
+            }
+        }
+
+        scope.launch {
+            repository.hardwareProfilesFlow.collect { profiles ->
+                hardwareProfilesCache = profiles
+                bluetoothDetector.updateHardwareProfiles(profiles)
+                recomputeHardwareAndDsp(smooth = false)
+            }
+        }
+
+        scope.launch {
+            bluetoothDetector.connectedDevice.collect { device ->
+                _liveState.value = _liveState.value.copy(
+                    connectedDevice = device,
+                    isOnline = decisionEngine.isInternetAvailable()
+                )
+                recomputeHardwareAndDsp(smooth = true)
+            }
+        }
+    }
+
+    fun refreshListenerStatus(context: Context) {
+        ensureInitialized(context)
+        val granted = MediaMonitorService.isNotificationListenerEnabled(appContext)
+        _liveState.value = _liveState.value.copy(
+            isNotificationAccessGranted = granted,
+            isOnline = decisionEngine.isInternetAvailable()
+        )
+        if (granted) {
+            MediaMonitorService.requestRebindIfGranted(appContext)
+        }
+    }
+
+    fun onServiceStateChanged(running: Boolean) {
+        val granted = if (initialized) MediaMonitorService.isNotificationListenerEnabled(appContext) else running
+        _liveState.value = _liveState.value.copy(
+            isServiceRunning = running,
+            isNotificationAccessGranted = granted
+        )
+    }
+
+    fun onAudioSessionOpened(context: Context, packageName: String, sessionId: Int) {
+        ensureInitialized(context)
+        scope.launch {
+            val monitored = latestSettings.monitoredPackages
+            if (packageName !in monitored) return@launch
+            synchronized(openAppSessions) {
+                openAppSessions[sessionId] = packageName
+            }
+            refreshSessionAttachment()
+        }
+    }
+
+    fun onAudioSessionClosed(context: Context, packageName: String, sessionId: Int) {
+        ensureInitialized(context)
+        scope.launch {
+            synchronized(openAppSessions) {
+                openAppSessions.remove(sessionId)
+            }
+            refreshSessionAttachment()
+        }
+    }
+
+    fun onTrackMetadataDetected(
+        context: Context,
+        title: String,
+        artist: String,
+        packageName: String? = null,
+        sourceAppName: String? = null,
+        albumArt: Bitmap? = null
+    ) {
+        ensureInitialized(context)
+        val cleanTitle = title.trim()
+        val cleanArtist = artist.trim()
+        if (cleanTitle.isEmpty()) return
+
+        if (albumArt != null) {
+            _liveState.value = _liveState.value.copy(albumArtBitmap = albumArt)
+        }
+
+        val key = normalizeSongKey(cleanArtist, cleanTitle)
+        if (key == lastAutoProcessedTrackKey && _liveState.value.currentTrackTitle.equals(cleanTitle, ignoreCase = true)) {
+            return
+        }
+        lastAutoProcessedTrackKey = key
+
+        val resolvedApp = sourceAppName ?: packageName?.let { friendlyAppLabel(it) }
+        analyzeAndApplyTrack(
+            title = cleanTitle,
+            artist = cleanArtist,
+            sourceAppName = resolvedApp,
+            detectedPackage = packageName,
+            albumArt = albumArt
+        )
+    }
+
+    fun analyzeAndApplyTrack(
+        title: String,
+        artist: String,
+        sourceAppName: String? = null,
+        detectedPackage: String? = null,
+        albumArt: Bitmap? = null
+    ) {
+        val cleanTitle = title.trim()
+        val cleanArtist = artist.trim()
+        if (cleanTitle.isEmpty()) return
+
+        scope.launch {
+            val online = decisionEngine.isInternetAvailable()
+            _liveState.value = _liveState.value.copy(
+                currentTrackTitle = cleanTitle,
+                currentTrackArtist = cleanArtist,
+                albumArtBitmap = albumArt ?: _liveState.value.albumArtBitmap,
+                detectedAppPackage = detectedPackage ?: _liveState.value.detectedAppPackage,
+                detectedAppLabel = sourceAppName ?: _liveState.value.detectedAppLabel,
+                isAnalyzingAi = true,
+                aiErrorMessage = null,
+                isOnline = online
+            )
+
+            val settings = preferencesRepository.settingsFlow.first()
+            val decision = decisionEngine.resolveTrackProfile(
+                title = cleanTitle,
+                artist = cleanArtist,
+                settings = settings
+            )
+
+            _liveState.value = _liveState.value.copy(
+                decisionSource = decision.source,
+                activeProfileLabel = decision.appliedLabel,
+                activeCategory = decision.category,
+                decisionReason = decision.reasonEs,
+                currentUserBandsDb = decision.bandsDb,
+                currentPreAmpOffsetDb = decision.preAmpOffsetDb,
+                isAnalyzingAi = false,
+                aiErrorMessage = decision.aiErrorMessage,
+                isOnline = decisionEngine.isInternetAvailable()
+            )
+
+            recomputeHardwareAndDsp(smooth = true)
+        }
+    }
+
+    fun applyManualPreset(presetId: Long?) {
+        scope.launch {
+            preferencesRepository.setManualPresetId(presetId)
+            if (presetId != null) {
+                val preset = repository.getPresetById(presetId)
+                if (preset != null) {
+                    preferencesRepository.setExtraBassDb(preset.extraBassDb)
+                    _liveState.value = _liveState.value.copy(
+                        decisionSource = DecisionSource.MANUAL_PRESET,
+                        activeProfileLabel = preset.name,
+                        activeCategory = null,
+                        decisionReason = preset.description.ifBlank { "Preset manual activo." },
+                        currentUserBandsDb = preset.bandsCsv.parseBandsCsv(),
+                        currentPreAmpOffsetDb = preset.preAmpOffsetDb,
+                        aiErrorMessage = null
+                    )
+                    recomputeHardwareAndDsp(smooth = true)
+                }
+            } else {
+                lastAutoProcessedTrackKey = null
+                val state = _liveState.value
+                if (state.currentTrackTitle.isNotBlank()) {
+                    analyzeAndApplyTrack(state.currentTrackTitle, state.currentTrackArtist)
+                } else {
+                    _liveState.value = state.copy(
+                        decisionReason = "Modo Híbrido Automático reactivado (Offline-First + IA)."
+                    )
+                }
+            }
+        }
+    }
+
+    fun updateLiveBand(bandIndex: Int, gainDb: Float) {
+        if (bandIndex !in 0..9) return
+        val updated = _liveState.value.currentUserBandsDb.toMutableList()
+        if (updated.size != 10) return
+        updated[bandIndex] = gainDb.coerceIn(-12f, 12f)
+        _liveState.value = _liveState.value.copy(
+            currentUserBandsDb = updated,
+            decisionSource = DecisionSource.MANUAL_PRESET,
+            activeProfileLabel = "Ajuste Personalizado"
+        )
+        recomputeHardwareAndDsp(smooth = false)
+    }
+
+    /**
+     * Rotary Hardware Knob 1: Sub-Bass (31 Hz & 62 Hz linked smoothly).
+     */
+    fun updateSubBassKnob(gainDb: Float) {
+        val clamped = gainDb.coerceIn(-6f, 12f)
+        val updated = _liveState.value.currentUserBandsDb.toMutableList()
+        if (updated.size != 10) return
+        updated[0] = clamped
+        updated[1] = (clamped * 0.90f).coerceIn(-12f, 12f)
+        _liveState.value = _liveState.value.copy(
+            currentUserBandsDb = updated,
+            decisionSource = DecisionSource.MANUAL_PRESET,
+            activeProfileLabel = "Estudio Sub-Bass"
+        )
+        recomputeHardwareAndDsp(smooth = false)
+    }
+
+    /**
+     * Rotary Hardware Knob 2: Punch (125 Hz).
+     */
+    fun updatePunchKnob(gainDb: Float) {
+        val clamped = gainDb.coerceIn(-6f, 12f)
+        val updated = _liveState.value.currentUserBandsDb.toMutableList()
+        if (updated.size != 10) return
+        updated[2] = clamped
+        _liveState.value = _liveState.value.copy(
+            currentUserBandsDb = updated,
+            decisionSource = DecisionSource.MANUAL_PRESET,
+            activeProfileLabel = "Estudio Punch"
+        )
+        recomputeHardwareAndDsp(smooth = false)
+    }
+
+    fun setMomentaryBypass(bypassed: Boolean) {
+        dspManager.setMomentaryBypass(bypassed)
+    }
+
+    fun setVisualizerUiActive(active: Boolean) {
+        if (!initialized) return
+        visualizerEngine.setUiActive(active, _liveState.value.activeAudioSessionId)
+    }
+
+    fun onAudioPermissionChanged() {
+        if (!initialized) return
+        visualizerEngine.onPermissionChanged(_liveState.value.activeAudioSessionId)
+    }
+
+    fun notifyPlaybackResumed() {
+        scope.launch {
+            ensureSessionContinuityOnPlaybackChange()
+        }
+    }
+
+    fun resetFlatBands() {
+        _liveState.value = _liveState.value.copy(
+            currentUserBandsDb = List(10) { 0f },
+            currentPreAmpOffsetDb = 0f,
+            decisionSource = DecisionSource.MANUAL_PRESET,
+            activeProfileLabel = "Plano (0 dB)"
+        )
+        recomputeHardwareAndDsp(smooth = true)
+    }
+
+    fun clearAiError() {
+        _liveState.value = _liveState.value.copy(aiErrorMessage = null)
+    }
+
+    fun refreshBluetoothDevices() {
+        bluetoothDetector.refreshDevices()
+        _liveState.value = _liveState.value.copy(
+            isOnline = decisionEngine.isInternetAvailable(),
+            isNotificationAccessGranted = MediaMonitorService.isNotificationListenerEnabled(appContext)
+        )
+    }
+
+    private fun refreshSessionAttachment() {
+        val latestEntry = synchronized(openAppSessions) {
+            openAppSessions.entries.lastOrNull()
+        }
+        val activeSessionId: Int
+        if (latestEntry != null) {
+            val (sessionId, pkg) = latestEntry
+            activeSessionId = sessionId
+            dspManager.attachToSession(sessionId = sessionId, isGlobal = false)
+            _liveState.value = _liveState.value.copy(
+                detectedAppPackage = pkg,
+                detectedAppLabel = friendlyAppLabel(pkg),
+                activeAudioSessionId = sessionId,
+                isGlobalFallbackActive = false
+            )
+        } else if (latestSettings.globalFallbackMode) {
+            activeSessionId = 0
+            dspManager.attachToSession(sessionId = 0, isGlobal = true)
+            _liveState.value = _liveState.value.copy(
+                detectedAppPackage = _liveState.value.detectedAppPackage,
+                detectedAppLabel = _liveState.value.detectedAppPackage?.let { friendlyAppLabel(it) }
+                    ?: "Modo Global (Sesión 0)",
+                activeAudioSessionId = 0,
+                isGlobalFallbackActive = true
+            )
+        } else {
+            activeSessionId = -1
+            dspManager.attachToSession(sessionId = -1, isGlobal = false)
+            _liveState.value = _liveState.value.copy(
+                detectedAppPackage = null,
+                detectedAppLabel = "Esperando Spotify / YouTube",
+                activeAudioSessionId = -1,
+                isGlobalFallbackActive = false
+            )
+        }
+        visualizerEngine.attachToSession(activeSessionId)
+    }
+
+    suspend fun cycleNextPresetFromTile() {
+        val presets = repository.getAllPresetsSnapshot()
+        if (presets.isEmpty()) return
+        val currentId = latestSettings.manualPresetId
+        val nextId: Long? = if (currentId == null) {
+            presets.first().id
+        } else {
+            val idx = presets.indexOfFirst { it.id == currentId }
+            if (idx < 0 || idx >= presets.lastIndex) null else presets[idx + 1].id
+        }
+        applyManualPreset(nextId)
+        BassAiTileService.requestTileUpdate(appContext)
+        BassAiAppWidgetProvider.requestWidgetUpdate(appContext)
+    }
+
+    suspend fun toggleBassBoostFromWidget() {
+        val current = preferencesRepository.settingsFlow.first()
+        if (!current.dspEnabled) {
+            preferencesRepository.setDspEnabled(true)
+            preferencesRepository.setExtraBassDb(4.5f)
+        } else if (current.extraBassDb >= 1.5f) {
+            preferencesRepository.setExtraBassDb(0.0f)
+        } else {
+            preferencesRepository.setExtraBassDb(4.5f)
+        }
+        BassAiAppWidgetProvider.requestWidgetUpdate(appContext)
+    }
+
+    private fun ensureSessionContinuityOnPlaybackChange() {
+        val latestEntry = synchronized(openAppSessions) {
+            openAppSessions.entries.lastOrNull()
+        }
+        if (latestEntry != null) {
+            dspManager.ensureHealthyAttachment(sessionId = latestEntry.key, isGlobal = false)
+            visualizerEngine.attachToSession(latestEntry.key)
+        } else if (latestSettings.globalFallbackMode) {
+            dspManager.ensureHealthyAttachment(sessionId = 0, isGlobal = true)
+            visualizerEngine.attachToSession(0)
+        }
+    }
+
+    private fun resolveActiveAppGainOffsetDb(state: LiveEngineState): Float {
+        val pkg = state.detectedAppPackage.orEmpty()
+        val label = state.detectedAppLabel
+        return when {
+            pkg == "com.spotify.music" || label.equals("Spotify", ignoreCase = true) ->
+                latestSettings.spotifyGainOffsetDb
+            pkg == "com.google.android.youtube" ||
+                pkg == "com.google.android.apps.youtube.music" ||
+                label.contains("YouTube", ignoreCase = true) ->
+                latestSettings.youtubeGainOffsetDb
+            else -> 0f
+        }
+    }
+
+    private fun isHeadphoneHardwareProfile(
+        hwProfile: HardwareProfileEntity?,
+        device: ConnectedAudioDevice
+    ): Boolean {
+        if (hwProfile?.highPassCut31Hz == true || hwProfile?.id == HardwareProfileIds.BLUETOOTH_SPEAKER_BASS) {
+            return false
+        }
+        if (hwProfile?.id == HardwareProfileIds.SOUNDCORE_LIBERTY_4_NC || hwProfile?.id?.startsWith("AUTOEQ_") == true) {
+            return true
+        }
+        return device.transportType == AudioTransportType.WIRED_HEADSET ||
+            device.transportType == AudioTransportType.BLUETOOTH_A2DP ||
+            device.transportType == AudioTransportType.BLUETOOTH_LE
+    }
+
+    private fun recomputeHardwareAndDsp(smooth: Boolean) {
+        val state = _liveState.value
+        val desiredHwId = if (latestSettings.selectedHardwareProfileId == HardwareProfileIds.AUTO) {
+            state.connectedDevice.matchedHardwareProfileId
+        } else {
+            latestSettings.selectedHardwareProfileId
+        }
+        val hwProfile = hardwareProfilesCache.firstOrNull { it.id == desiredHwId }
+            ?: hardwareProfilesCache.firstOrNull { it.id == HardwareProfileIds.NEUTRAL_CUSTOM }
+
+        if (state.activeHardwareProfile != hwProfile) {
+            _liveState.value = _liveState.value.copy(activeHardwareProfile = hwProfile)
+        }
+
+        val loudness31 = if (latestSettings.dynamicLoudnessEnabled) latestLoudness.boost31HzDb else 0f
+        val loudness62 = if (latestSettings.dynamicLoudnessEnabled) latestLoudness.boost62HzDb else 0f
+        val appGainOffset = resolveActiveAppGainOffsetDb(state)
+        val headphoneProfile = isHeadphoneHardwareProfile(hwProfile, state.connectedDevice)
+
+        dspManager.applyProfile(
+            target = DspTargetProfile(
+                userBandsDb = _liveState.value.currentUserBandsDb,
+                hardwareProfile = hwProfile,
+                extraBassDb = latestSettings.extraBassDb,
+                preAmpOffsetDb = _liveState.value.currentPreAmpOffsetDb,
+                mbcEnabled = latestSettings.mbcEnabled,
+                limiterEnabled = latestSettings.limiterEnabled,
+                smartStereoEnabled = latestSettings.smartStereoEnabled,
+                isHeadphoneProfile = headphoneProfile,
+                appGainOffsetDb = appGainOffset,
+                loudnessBoost31HzDb = loudness31,
+                loudnessBoost62HzDb = loudness62,
+                volumePercent = latestLoudness.volumePercent
+            ),
+            smoothTransition = smooth
+        )
+        BassAiTileService.requestTileUpdate(appContext)
+        BassAiAppWidgetProvider.requestWidgetUpdate(appContext)
+    }
+
+    fun friendlyAppLabel(packageName: String): String = when (packageName) {
+        "com.spotify.music" -> "Spotify"
+        "com.google.android.youtube" -> "YouTube"
+        "com.google.android.apps.youtube.music" -> "YouTube Music"
+        "com.aspiro.tidal" -> "TIDAL"
+        "com.apple.android.music" -> "Apple Music"
+        "deezer.android.app" -> "Deezer"
+        else -> packageName.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+    }
+}
+
+/**
+ * NotificationListenerService + MediaSessionManager monitor that automatically detects
+ * live track title and artist from Spotify, YouTube, and user-added media apps in background.
+ */
+class MediaMonitorService : NotificationListenerService() {
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var mediaSessionManager: MediaSessionManager? = null
+    private val activeControllers = LinkedHashMap<String, Pair<MediaController, MediaController.Callback>>()
+    private var sessionsListenerRegistered = false
+
+    private val componentName by lazy {
+        ComponentName(this, MediaMonitorService::class.java)
+    }
+
+    private val activeSessionsChangedListener =
+        MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
+            syncMediaControllers(controllers.orEmpty())
+        }
+
+    override fun onCreate() {
+        super.onCreate()
+        BassAiEngineHub.ensureInitialized(applicationContext)
+        mediaSessionManager = getSystemService(MediaSessionManager::class.java)
+
+        // Re-sync controllers whenever monitored package list changes in DataStore
+        serviceScope.launch {
+            BassAiEngineHub.preferencesRepository.settingsFlow.collect {
+                if (sessionsListenerRegistered) {
+                    refreshActiveMediaSessions()
+                }
+            }
+        }
+    }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        Log.d(TAG, "NotificationListenerService connected")
+        BassAiEngineHub.ensureInitialized(applicationContext)
+        BassAiEngineHub.onServiceStateChanged(true)
+        registerMediaSessionListener()
+    }
+
+    override fun onListenerDisconnected() {
+        super.onListenerDisconnected()
+        Log.d(TAG, "NotificationListenerService disconnected")
+        unregisterMediaSessionListener()
+        BassAiEngineHub.onServiceStateChanged(false)
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        super.onNotificationPosted(sbn)
+        if (sbn == null) return
+        val pkg = sbn.packageName ?: return
+        val monitored = BassAiEngineHub.latestSettings.monitoredPackages
+        if (pkg !in monitored) return
+
+        val notification = sbn.notification ?: return
+        val extras = notification.extras ?: return
+        val isMediaNotification = extras.containsKey(Notification.EXTRA_MEDIA_SESSION) ||
+            notification.category == Notification.CATEGORY_TRANSPORT
+
+        if (!isMediaNotification) return
+
+        // Refresh MediaSessionManager controllers first (most accurate source)
+        refreshActiveMediaSessions()
+
+        // Secondary fallback directly from notification extras if controller hasn't published yet
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val artist = (
+            extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+                ?: extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()
+            )?.trim().orEmpty()
+
+        if (title.isNotBlank()) {
+            BassAiEngineHub.onTrackMetadataDetected(
+                context = applicationContext,
+                title = title,
+                artist = artist,
+                packageName = pkg
+            )
+        }
+    }
+
+    override fun onDestroy() {
+        unregisterMediaSessionListener()
+        BassAiEngineHub.onServiceStateChanged(false)
+        super.onDestroy()
+    }
+
+    private fun registerMediaSessionListener() {
+        val manager = mediaSessionManager ?: return
+        if (sessionsListenerRegistered) {
+            refreshActiveMediaSessions()
+            return
+        }
+        try {
+            manager.addOnActiveSessionsChangedListener(activeSessionsChangedListener, componentName)
+            sessionsListenerRegistered = true
+            refreshActiveMediaSessions()
+        } catch (se: SecurityException) {
+            Log.w(TAG, "Notification listener permission not yet active for MediaSessionManager", se)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed registering OnActiveSessionsChangedListener", e)
+        }
+    }
+
+    private fun unregisterMediaSessionListener() {
+        try {
+            if (sessionsListenerRegistered) {
+                mediaSessionManager?.removeOnActiveSessionsChangedListener(activeSessionsChangedListener)
+                sessionsListenerRegistered = false
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error removing OnActiveSessionsChangedListener", e)
+        }
+        clearAllControllers()
+    }
+
+    private fun refreshActiveMediaSessions() {
+        val manager = mediaSessionManager ?: return
+        try {
+            val controllers = manager.getActiveSessions(componentName)
+            syncMediaControllers(controllers)
+        } catch (se: SecurityException) {
+            Log.w(TAG, "Cannot query active sessions without listener access", se)
+        } catch (e: Exception) {
+            Log.w(TAG, "Error querying active MediaSessions", e)
+        }
+    }
+
+    private fun syncMediaControllers(controllers: List<MediaController>) {
+        val monitored = BassAiEngineHub.latestSettings.monitoredPackages
+        val filtered = controllers.filter { it.packageName in monitored }
+        val activeKeys = filtered.map { controllerKey(it) }.toSet()
+
+        // Remove stale controllers
+        val staleKeys = activeControllers.keys.filter { it !in activeKeys }
+        staleKeys.forEach { key ->
+            activeControllers.remove(key)?.let { (controller, cb) ->
+                try {
+                    controller.unregisterCallback(cb)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        // Register callbacks for new controllers & inspect playing metadata immediately
+        filtered.forEach { controller ->
+            val key = controllerKey(controller)
+            if (!activeControllers.containsKey(key)) {
+                val callback = object : MediaController.Callback() {
+                    override fun onMetadataChanged(metadata: MediaMetadata?) {
+                        extractAndEmitMetadata(controller.packageName, metadata, controller.playbackState)
+                    }
+
+                    override fun onPlaybackStateChanged(state: PlaybackState?) {
+                        if (state?.state == PlaybackState.STATE_PLAYING) {
+                            BassAiEngineHub.notifyPlaybackResumed()
+                            extractAndEmitMetadata(controller.packageName, controller.metadata, state)
+                        }
+                    }
+                }
+                try {
+                    controller.registerCallback(callback)
+                    activeControllers[key] = controller to callback
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed registering MediaController callback for ${controller.packageName}", e)
+                }
+            }
+
+            // Immediately process currently playing session (or first valid metadata if none is actively playing)
+            val pbState = controller.playbackState
+            if (pbState?.state == PlaybackState.STATE_PLAYING || pbState == null) {
+                extractAndEmitMetadata(controller.packageName, controller.metadata, pbState)
+            }
+        }
+    }
+
+    private fun extractAndEmitMetadata(
+        packageName: String,
+        metadata: MediaMetadata?,
+        playbackState: PlaybackState?
+    ) {
+        if (metadata == null) return
+        // Ignore paused sessions if another state is explicitly stopped/paused
+        if (playbackState != null &&
+            playbackState.state != PlaybackState.STATE_PLAYING &&
+            playbackState.state != PlaybackState.STATE_BUFFERING &&
+            playbackState.state != PlaybackState.STATE_NONE
+        ) {
+            return
+        }
+
+        val title = (
+            metadata.getString(MediaMetadata.METADATA_KEY_TITLE)
+                ?: metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+            )?.trim().orEmpty()
+
+        val artist = (
+            metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                ?: metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+                ?: metadata.getString(MediaMetadata.METADATA_KEY_AUTHOR)
+                ?: metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)
+            )?.trim().orEmpty()
+
+        val rawArt = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+        val scaledArt = rawArt?.let { bmp ->
+            val maxDim = 256
+            if (bmp.width > maxDim || bmp.height > maxDim) {
+                val scale = maxDim.toFloat() / maxOf(bmp.width, bmp.height).toFloat()
+                Bitmap.createScaledBitmap(
+                    bmp,
+                    (bmp.width * scale).toInt().coerceAtLeast(1),
+                    (bmp.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+            } else {
+                bmp
+            }
+        }
+
+        if (title.isNotBlank()) {
+            Log.d(TAG, "MediaSession detected [$packageName]: $artist - $title (art=${scaledArt != null})")
+            BassAiEngineHub.onTrackMetadataDetected(
+                context = applicationContext,
+                title = title,
+                artist = artist,
+                packageName = packageName,
+                albumArt = scaledArt
+            )
+        }
+    }
+
+    private fun clearAllControllers() {
+        activeControllers.values.forEach { (controller, cb) ->
+            try {
+                controller.unregisterCallback(cb)
+            } catch (_: Exception) {
+            }
+        }
+        activeControllers.clear()
+    }
+
+    private fun controllerKey(controller: MediaController): String =
+        "${controller.packageName}:${controller.sessionToken.hashCode()}"
+
+    companion object {
+        fun isNotificationListenerEnabled(context: Context): Boolean {
+            val enabled = Settings.Secure.getString(
+                context.contentResolver,
+                "enabled_notification_listeners"
+            ).orEmpty()
+            return enabled.contains(context.packageName)
+        }
+
+        fun openNotificationListenerSettings(context: Context) {
+            val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                context.startActivity(intent)
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not open Notification Listener settings", e)
+            }
+        }
+
+        fun requestRebindIfGranted(context: Context) {
+            if (!isNotificationListenerEnabled(context)) return
+            try {
+                requestRebind(ComponentName(context, MediaMonitorService::class.java))
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed requesting NotificationListenerService rebind", e)
+            }
+        }
+    }
+}

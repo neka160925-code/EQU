@@ -1,0 +1,158 @@
+package com.example.data.local
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.model.HardwareProfileIds
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.bassAiDataStore: DataStore<Preferences> by preferencesDataStore(name = "bassai_eq_prefs")
+
+data class UserSettings(
+    val dspEnabled: Boolean = true,
+    val strictOfflineMode: Boolean = false,
+    val globalFallbackMode: Boolean = true,
+    val manualPresetId: Long? = null,
+    val selectedHardwareProfileId: String = HardwareProfileIds.AUTO,
+    val extraBassDb: Float = 2.0f,
+    val mbcEnabled: Boolean = true,
+    val limiterEnabled: Boolean = true,
+    val dynamicLoudnessEnabled: Boolean = true,
+    val smartStereoEnabled: Boolean = true,
+    val spotifyGainOffsetDb: Float = 0.0f,
+    val youtubeGainOffsetDb: Float = 0.0f,
+    val onboardingCompleted: Boolean = false,
+    val tileActionMode: String = TILE_MODE_TOGGLE_DSP,
+    val monitoredPackages: Set<String> = DEFAULT_MONITORED_PACKAGES
+) {
+    companion object {
+        const val TILE_MODE_TOGGLE_DSP = "TOGGLE_DSP"
+        const val TILE_MODE_CYCLE_PRESET = "CYCLE_PRESET"
+        val DEFAULT_MONITORED_PACKAGES = setOf(
+            "com.spotify.music",
+            "com.google.android.youtube"
+        )
+    }
+}
+
+class UserPreferencesRepository(private val context: Context) {
+    private object Keys {
+        val DSP_ENABLED = booleanPreferencesKey("dsp_enabled")
+        val STRICT_OFFLINE_MODE = booleanPreferencesKey("strict_offline_mode")
+        val GLOBAL_FALLBACK_MODE = booleanPreferencesKey("global_fallback_mode")
+        val MANUAL_PRESET_ID = longPreferencesKey("manual_preset_id")
+        val HARDWARE_PROFILE_ID = stringPreferencesKey("hardware_profile_id")
+        val EXTRA_BASS_DB = floatPreferencesKey("extra_bass_db")
+        val MBC_ENABLED = booleanPreferencesKey("mbc_enabled")
+        val LIMITER_ENABLED = booleanPreferencesKey("limiter_enabled")
+        val DYNAMIC_LOUDNESS_ENABLED = booleanPreferencesKey("dynamic_loudness_enabled")
+        val SMART_STEREO_ENABLED = booleanPreferencesKey("smart_stereo_enabled")
+        val SPOTIFY_GAIN_OFFSET_DB = floatPreferencesKey("spotify_gain_offset_db")
+        val YOUTUBE_GAIN_OFFSET_DB = floatPreferencesKey("youtube_gain_offset_db")
+        val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
+        val TILE_ACTION_MODE = stringPreferencesKey("tile_action_mode")
+        val MONITORED_PACKAGES = stringSetPreferencesKey("monitored_packages")
+    }
+
+    val settingsFlow: Flow<UserSettings> = context.bassAiDataStore.data.map { prefs ->
+        val rawPresetId = prefs[Keys.MANUAL_PRESET_ID] ?: -1L
+        UserSettings(
+            dspEnabled = prefs[Keys.DSP_ENABLED] ?: true,
+            strictOfflineMode = prefs[Keys.STRICT_OFFLINE_MODE] ?: false,
+            globalFallbackMode = prefs[Keys.GLOBAL_FALLBACK_MODE] ?: true,
+            manualPresetId = rawPresetId.takeIf { it >= 0L },
+            selectedHardwareProfileId = prefs[Keys.HARDWARE_PROFILE_ID] ?: HardwareProfileIds.AUTO,
+            extraBassDb = prefs[Keys.EXTRA_BASS_DB] ?: 2.0f,
+            mbcEnabled = prefs[Keys.MBC_ENABLED] ?: true,
+            limiterEnabled = prefs[Keys.LIMITER_ENABLED] ?: true,
+            dynamicLoudnessEnabled = prefs[Keys.DYNAMIC_LOUDNESS_ENABLED] ?: true,
+            smartStereoEnabled = prefs[Keys.SMART_STEREO_ENABLED] ?: true,
+            spotifyGainOffsetDb = prefs[Keys.SPOTIFY_GAIN_OFFSET_DB] ?: 0.0f,
+            youtubeGainOffsetDb = prefs[Keys.YOUTUBE_GAIN_OFFSET_DB] ?: 0.0f,
+            onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
+            tileActionMode = prefs[Keys.TILE_ACTION_MODE] ?: UserSettings.TILE_MODE_TOGGLE_DSP,
+            monitoredPackages = prefs[Keys.MONITORED_PACKAGES] ?: UserSettings.DEFAULT_MONITORED_PACKAGES
+        )
+    }
+
+    suspend fun setDspEnabled(enabled: Boolean) {
+        context.bassAiDataStore.edit { it[Keys.DSP_ENABLED] = enabled }
+    }
+
+    suspend fun setStrictOfflineMode(enabled: Boolean) {
+        context.bassAiDataStore.edit { it[Keys.STRICT_OFFLINE_MODE] = enabled }
+    }
+
+    suspend fun setGlobalFallbackMode(enabled: Boolean) {
+        context.bassAiDataStore.edit { it[Keys.GLOBAL_FALLBACK_MODE] = enabled }
+    }
+
+    suspend fun setManualPresetId(presetId: Long?) {
+        context.bassAiDataStore.edit { it[Keys.MANUAL_PRESET_ID] = presetId ?: -1L }
+    }
+
+    suspend fun setHardwareProfileId(profileId: String) {
+        context.bassAiDataStore.edit { it[Keys.HARDWARE_PROFILE_ID] = profileId }
+    }
+
+    suspend fun setExtraBassDb(db: Float) {
+        context.bassAiDataStore.edit { it[Keys.EXTRA_BASS_DB] = db.coerceIn(0f, 8f) }
+    }
+
+    suspend fun setMbcEnabled(enabled: Boolean) {
+        context.bassAiDataStore.edit { it[Keys.MBC_ENABLED] = enabled }
+    }
+
+    suspend fun setLimiterEnabled(enabled: Boolean) {
+        context.bassAiDataStore.edit { it[Keys.LIMITER_ENABLED] = enabled }
+    }
+
+    suspend fun setDynamicLoudnessEnabled(enabled: Boolean) {
+        context.bassAiDataStore.edit { it[Keys.DYNAMIC_LOUDNESS_ENABLED] = enabled }
+    }
+
+    suspend fun setSmartStereoEnabled(enabled: Boolean) {
+        context.bassAiDataStore.edit { it[Keys.SMART_STEREO_ENABLED] = enabled }
+    }
+
+    suspend fun setSpotifyGainOffsetDb(db: Float) {
+        context.bassAiDataStore.edit { it[Keys.SPOTIFY_GAIN_OFFSET_DB] = db.coerceIn(-6f, 6f) }
+    }
+
+    suspend fun setYoutubeGainOffsetDb(db: Float) {
+        context.bassAiDataStore.edit { it[Keys.YOUTUBE_GAIN_OFFSET_DB] = db.coerceIn(-6f, 6f) }
+    }
+
+    suspend fun setOnboardingCompleted(completed: Boolean) {
+        context.bassAiDataStore.edit { it[Keys.ONBOARDING_COMPLETED] = completed }
+    }
+
+    suspend fun setTileActionMode(mode: String) {
+        context.bassAiDataStore.edit { it[Keys.TILE_ACTION_MODE] = mode }
+    }
+
+    suspend fun addMonitoredPackage(packageName: String) {
+        val clean = packageName.trim()
+        if (clean.isEmpty()) return
+        context.bassAiDataStore.edit { prefs ->
+            val current = prefs[Keys.MONITORED_PACKAGES] ?: UserSettings.DEFAULT_MONITORED_PACKAGES
+            prefs[Keys.MONITORED_PACKAGES] = current + clean
+        }
+    }
+
+    suspend fun removeMonitoredPackage(packageName: String) {
+        context.bassAiDataStore.edit { prefs ->
+            val current = prefs[Keys.MONITORED_PACKAGES] ?: UserSettings.DEFAULT_MONITORED_PACKAGES
+            val updated = current - packageName
+            prefs[Keys.MONITORED_PACKAGES] = updated.ifEmpty { UserSettings.DEFAULT_MONITORED_PACKAGES }
+        }
+    }
+}

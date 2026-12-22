@@ -1,0 +1,650 @@
+package com.example.dsp
+
+import android.media.audiofx.DynamicsProcessing
+import android.util.Log
+import com.example.data.local.HardwareProfileEntity
+import com.example.data.model.EQ_FREQUENCIES_HZ
+import com.example.data.model.HardwareProfileIds
+import com.example.data.model.parseBandsCsv
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlin.math.min
+
+private const val TAG = "AudioDspManager"
+
+data class FactoryHardwareProfile(
+    val id: String,
+    val name: String,
+    val subtitle: String,
+    val matchKeywordsCsv: String,
+    val bandsDb: FloatArray,
+    val inputGainDb: Float,
+    val mbcLowFreqActive: Boolean,
+    val mbcThresholdDb: Float,
+    val mbcRatio: Float,
+    val highPassCut31Hz: Boolean
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is FactoryHardwareProfile) return false
+        return id == other.id &&
+            name == other.name &&
+            bandsDb.contentEquals(other.bandsDb) &&
+            inputGainDb == other.inputGainDb
+    }
+
+    override fun hashCode(): Int {
+        var result = id.hashCode()
+        result = 31 * result + bandsDb.contentHashCode()
+        result = 31 * result + inputGainDb.hashCode()
+        return result
+    }
+}
+
+data class DspTargetProfile(
+    val userBandsDb: List<Float>,
+    val hardwareProfile: HardwareProfileEntity?,
+    val extraBassDb: Float,
+    val preAmpOffsetDb: Float,
+    val mbcEnabled: Boolean,
+    val limiterEnabled: Boolean,
+    val smartStereoEnabled: Boolean = true,
+    val isHeadphoneProfile: Boolean = true,
+    val appGainOffsetDb: Float = 0f,
+    val loudnessBoost31HzDb: Float = 0f,
+    val loudnessBoost62HzDb: Float = 0f,
+    val volumePercent: Int = 50
+)
+
+data class DspTelemetry(
+    val isEnabled: Boolean = true,
+    val isMomentaryBypassed: Boolean = false,
+    val isAttachedToHardware: Boolean = false,
+    val activeSessionId: Int = -1,
+    val isGlobalSession: Boolean = false,
+    val appliedBandsDb: List<Float> = List(10) { 0f },
+    val inputGainDb: Float = 0f,
+    val activeAppGainOffsetDb: Float = 0f,
+    val smartStereoActive: Boolean = false,
+    val mbcLowBandActive: Boolean = true,
+    val mbcLowThresholdDb: Float = -16.0f,
+    val mbcLowRatio: Float = 3.2f,
+    val highPassSubsonicActive: Boolean = false,
+    val limiterThresholdDb: Float = -1.0f,
+    val limiterRatio: Float = 10.0f,
+    val loudnessBoostDb: Float = 0f,
+    val volumePercent: Int = 50,
+    val reconnectionsCount: Int = 0,
+    val isTransitioning: Boolean = false,
+    val statusMessage: String = "Listo para sesión de audio"
+)
+
+class AudioDspManager {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val lock = Any()
+
+    private var dynamicsProcessing: DynamicsProcessing? = null
+    private var transitionJob: Job? = null
+
+    private var currentBands = FloatArray(10) { 0f }
+    private var currentInputGainDb = 0f
+    private var currentMbcPostGainDb = 0f
+
+    private var lastTarget: DspTargetProfile? = null
+    private var currentSessionId: Int = -1
+    private var isEnabledFlag: Boolean = true
+    private var isMomentaryBypassFlag: Boolean = false
+
+    private val _telemetry = MutableStateFlow(DspTelemetry())
+    val telemetry: StateFlow<DspTelemetry> = _telemetry.asStateFlow()
+
+    /**
+     * Verifies DynamicsProcessing is still healthy after Spotify/YouTube playback changes
+     * (e.g. ads or next video) and seamlessly re-binds if invalidated or detached.
+     */
+    fun ensureHealthyAttachment(sessionId: Int, isGlobal: Boolean) {
+        val needsRebind = synchronized(lock) {
+            if (sessionId < 0) return
+            val dp = dynamicsProcessing
+            if (dp == null || currentSessionId != sessionId) {
+                true
+            } else {
+                try {
+                    val active = dp.enabled
+                    val desired = isEnabledFlag && !isMomentaryBypassFlag
+                    if (active != desired) {
+                        dp.enabled = desired
+                    }
+                    false
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Detected stale DynamicsProcessing handle on session $sessionId; reconnecting", t)
+                    true
+                }
+            }
+        }
+        if (needsRebind) {
+            attachToSession(sessionId = sessionId, isGlobal = isGlobal, forceReconnect = true)
+        } else {
+            lastTarget?.let { target ->
+                applyProfile(target, smoothTransition = false)
+            }
+        }
+    }
+
+    /**
+     * Attaches multi-channel DynamicsProcessing to a specific app audio session (e.g., Spotify or YouTube)
+     * or session 0 when Global Mode fallback is active.
+     */
+    fun attachToSession(sessionId: Int, isGlobal: Boolean, forceReconnect: Boolean = false) {
+        synchronized(lock) {
+            if (!forceReconnect && currentSessionId == sessionId && dynamicsProcessing != null) {
+                return
+            }
+            releaseInternal()
+            currentSessionId = sessionId
+
+            if (sessionId < 0) {
+                _telemetry.value = _telemetry.value.copy(
+                    isAttachedToHardware = false,
+                    activeSessionId = -1,
+                    isGlobalSession = false,
+                    statusMessage = "Esperando sesión de Spotify o YouTube"
+                )
+                return
+            }
+
+            try {
+                val config = buildDefaultConfig()
+                val dp = DynamicsProcessing(0, sessionId, config)
+                dp.enabled = isEnabledFlag && !isMomentaryBypassFlag
+                dynamicsProcessing = dp
+
+                val nextReconnects = if (forceReconnect) _telemetry.value.reconnectionsCount + 1 else _telemetry.value.reconnectionsCount
+                _telemetry.value = _telemetry.value.copy(
+                    isAttachedToHardware = true,
+                    activeSessionId = sessionId,
+                    isGlobalSession = isGlobal,
+                    reconnectionsCount = nextReconnects,
+                    statusMessage = if (isGlobal) {
+                        "Vinculado en Modo Global (Sesión 0)"
+                    } else {
+                        "Vinculado a sesión dedicada #$sessionId"
+                    }
+                )
+                Log.d(TAG, "DynamicsProcessing (2-ch multi-channel) attached to sessionId=$sessionId (global=$isGlobal, reconnect=$forceReconnect)")
+            } catch (t: Throwable) {
+                Log.w(TAG, "DynamicsProcessing unavailable on session $sessionId: ${t.message}")
+                releaseInternal()
+                _telemetry.value = _telemetry.value.copy(
+                    isAttachedToHardware = false,
+                    activeSessionId = sessionId,
+                    isGlobalSession = isGlobal,
+                    statusMessage = if (isGlobal) {
+                        "Perfil listo · Modo Global (emulador/hardware limitado)"
+                    } else {
+                        "Sesión #$sessionId detectada (DSP hardware restringido)"
+                    }
+                )
+            }
+        }
+
+        lastTarget?.let { target ->
+            applyProfile(target, smoothTransition = false)
+        }
+    }
+
+    fun setEnabled(enabled: Boolean) {
+        synchronized(lock) {
+            isEnabledFlag = enabled
+            val effectiveEnabled = isEnabledFlag && !isMomentaryBypassFlag
+            try {
+                dynamicsProcessing?.enabled = effectiveEnabled
+            } catch (t: Throwable) {
+                Log.w(TAG, "Error toggling DynamicsProcessing enabled=$effectiveEnabled; detaching stale handle", t)
+                releaseInternal()
+                _telemetry.value = _telemetry.value.copy(isAttachedToHardware = false)
+            }
+            _telemetry.value = _telemetry.value.copy(isEnabled = enabled)
+        }
+    }
+
+    /**
+     * Momentary A/B Bypass: while held down, temporarily disables DynamicsProcessing
+     * so the user hears the untouched original audio, restoring EQ immediately on release.
+     */
+    fun setMomentaryBypass(bypassed: Boolean) {
+        synchronized(lock) {
+            if (isMomentaryBypassFlag == bypassed) return
+            isMomentaryBypassFlag = bypassed
+            val effectiveEnabled = isEnabledFlag && !isMomentaryBypassFlag
+            try {
+                dynamicsProcessing?.enabled = effectiveEnabled
+            } catch (t: Throwable) {
+                Log.w(TAG, "Error applying momentary A/B bypass=$bypassed; detaching stale handle", t)
+                releaseInternal()
+                _telemetry.value = _telemetry.value.copy(isAttachedToHardware = false)
+            }
+            _telemetry.value = _telemetry.value.copy(isMomentaryBypassed = bypassed)
+        }
+    }
+
+    /**
+     * Combines hardware base curve + user/AI EQ curve + Extra Bass + dynamic loudness +
+     * per-app Spotify/YouTube gain compensation + Smart Stereo multi-channel shaping.
+     */
+    fun applyProfile(target: DspTargetProfile, smoothTransition: Boolean) {
+        lastTarget = target
+
+        val hwBands = target.hardwareProfile?.baseBandsCsv?.parseBandsCsv() ?: List(10) { 0f }
+        val combinedBands = FloatArray(10) { idx ->
+            val extraBassContribution = when (idx) {
+                0 -> if (target.hardwareProfile?.highPassCut31Hz == true) 0f else target.extraBassDb * 0.90f
+                1 -> target.extraBassDb * 0.75f
+                2 -> target.extraBassDb * 0.35f
+                else -> 0f
+            }
+            val loudnessContribution = when (idx) {
+                0 -> if (target.hardwareProfile?.highPassCut31Hz == true && target.loudnessBoost31HzDb > 0f) {
+                    0f
+                } else {
+                    target.loudnessBoost31HzDb
+                }
+                1 -> target.loudnessBoost62HzDb
+                else -> 0f
+            }
+            var raw = hwBands[idx] +
+                target.userBandsDb.getOrElse(idx) { 0f } +
+                extraBassContribution +
+                loudnessContribution
+            // Protect Bluetooth speakers below 45 Hz against excursion distortion
+            if (idx == 0 && target.hardwareProfile?.highPassCut31Hz == true) {
+                raw = raw.coerceAtMost(-3.5f)
+            }
+            raw.coerceIn(-12f, 12f)
+        }
+
+        // Compute anti-clipping pre-amp floor (hardware pre-amp, preset pre-amp, or dynamic auto-headroom)
+        // plus per-app Spotify/YouTube level compensation without double-attenuating.
+        val peakBoost = combinedBands.maxOrNull()?.coerceAtLeast(0f) ?: 0f
+        val autoPreAmp = -(peakBoost * 0.85f)
+        val hardwarePreAmp = target.hardwareProfile?.basePreAmpDb ?: FACTORY_NEUTRAL_FLAT.inputGainDb
+        val basePreAmpFloor = min(min(autoPreAmp, hardwarePreAmp), target.preAmpOffsetDb)
+        val targetInputGain = (basePreAmpFloor + target.appGainOffsetDb)
+            .coerceIn(-16.0f, 4.0f)
+
+        val mbcActive = target.mbcEnabled && (target.hardwareProfile?.mbcLowFreqActive ?: true)
+        val mbcThreshold = target.hardwareProfile?.mbcThresholdDb ?: -16.0f
+        val mbcRatio = target.hardwareProfile?.mbcRatio ?: 3.2f
+        val targetMbcPostGain = if (mbcActive) (1.2f + target.extraBassDb * 0.25f).coerceIn(0f, 4.0f) else 0f
+        val smartStereoActive = target.smartStereoEnabled && target.isHeadphoneProfile
+
+        val effectiveLoudnessDisplay = if (target.hardwareProfile?.highPassCut31Hz == true && target.loudnessBoost31HzDb > 0f) {
+            target.loudnessBoost62HzDb
+        } else {
+            target.loudnessBoost31HzDb
+        }
+
+        transitionJob?.cancel()
+
+        if (!smoothTransition) {
+            currentBands = combinedBands.copyOf()
+            currentInputGainDb = targetInputGain
+            currentMbcPostGainDb = targetMbcPostGain
+            pushParametersToHardware(
+                bands = currentBands,
+                inputGainDb = currentInputGainDb,
+                mbcEnabled = mbcActive,
+                mbcThresholdDb = mbcThreshold,
+                mbcRatio = mbcRatio,
+                mbcLowPostGainDb = currentMbcPostGainDb,
+                limiterEnabled = target.limiterEnabled,
+                smartStereoActive = smartStereoActive
+            )
+            _telemetry.value = _telemetry.value.copy(
+                isEnabled = isEnabledFlag,
+                isMomentaryBypassed = isMomentaryBypassFlag,
+                appliedBandsDb = currentBands.toList(),
+                inputGainDb = currentInputGainDb,
+                activeAppGainOffsetDb = target.appGainOffsetDb,
+                smartStereoActive = smartStereoActive,
+                mbcLowBandActive = mbcActive,
+                mbcLowThresholdDb = mbcThreshold,
+                mbcLowRatio = mbcRatio,
+                highPassSubsonicActive = target.hardwareProfile?.highPassCut31Hz == true,
+                limiterThresholdDb = -1.0f,
+                limiterRatio = 10.0f,
+                loudnessBoostDb = effectiveLoudnessDisplay,
+                volumePercent = target.volumePercent,
+                isTransitioning = false
+            )
+            return
+        }
+
+        val startBands = currentBands.copyOf()
+        val startInputGain = currentInputGainDb
+        val startMbcGain = currentMbcPostGainDb
+
+        transitionJob = scope.launch {
+            val steps = 25
+            val stepDelayMs = 40L // 25 * 40ms = 1000ms smooth transition
+            _telemetry.value = _telemetry.value.copy(isTransitioning = true)
+
+            for (step in 1..steps) {
+                if (!isActive) break
+                val t = step.toFloat() / steps.toFloat()
+                val eased = if (t < 0.5f) 4f * t * t * t else 1f - (-2f * t + 2f).let { it * it * it } / 2f
+
+                val interpBands = FloatArray(10) { idx ->
+                    startBands[idx] + (combinedBands[idx] - startBands[idx]) * eased
+                }
+                val interpInputGain = startInputGain + (targetInputGain - startInputGain) * eased
+                val interpMbcGain = startMbcGain + (targetMbcPostGain - startMbcGain) * eased
+
+                currentBands = interpBands
+                currentInputGainDb = interpInputGain
+                currentMbcPostGainDb = interpMbcGain
+
+                pushParametersToHardware(
+                    bands = interpBands,
+                    inputGainDb = interpInputGain,
+                    mbcEnabled = mbcActive,
+                    mbcThresholdDb = mbcThreshold,
+                    mbcRatio = mbcRatio,
+                    mbcLowPostGainDb = interpMbcGain,
+                    limiterEnabled = target.limiterEnabled,
+                    smartStereoActive = smartStereoActive
+                )
+
+                _telemetry.value = _telemetry.value.copy(
+                    isEnabled = isEnabledFlag,
+                    isMomentaryBypassed = isMomentaryBypassFlag,
+                    appliedBandsDb = interpBands.toList(),
+                    inputGainDb = interpInputGain,
+                    activeAppGainOffsetDb = target.appGainOffsetDb,
+                    smartStereoActive = smartStereoActive,
+                    mbcLowBandActive = mbcActive,
+                    mbcLowThresholdDb = mbcThreshold,
+                    mbcLowRatio = mbcRatio,
+                    highPassSubsonicActive = target.hardwareProfile?.highPassCut31Hz == true,
+                    limiterThresholdDb = -1.0f,
+                    limiterRatio = 10.0f,
+                    loudnessBoostDb = effectiveLoudnessDisplay,
+                    volumePercent = target.volumePercent,
+                    isTransitioning = step < steps
+                )
+                delay(stepDelayMs)
+            }
+        }
+    }
+
+    private fun buildDefaultConfig(): DynamicsProcessing.Config {
+        val builder = DynamicsProcessing.Config.Builder(
+            DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+            2,    // Independent Left (0) & Right (1) channels
+            true, // PreEq in use
+            10,   // 10-band PreEq
+            true, // MBC in use
+            3,    // 3-band MBC (Low <120Hz centered, Mid 120-4000Hz, High >4000Hz)
+            true, // PostEq in use for Smart Stereo 2 kHz - 8 kHz headphone spatial aperture
+            4,    // 4-band PostEq: 120 Hz (locked 0 dB), 2 kHz, 4 kHz, 8 kHz
+            true  // Limiter in use
+        )
+
+        val preEq = DynamicsProcessing.Eq(true, true, 10)
+        for (i in 0 until 10) {
+            val cutoffHz = EQ_FREQUENCIES_HZ[i]
+            preEq.setBand(i, DynamicsProcessing.EqBand(true, cutoffHz, 0f))
+        }
+        builder.setPreEqByChannelIndex(0, preEq)
+        builder.setPreEqByChannelIndex(1, preEq)
+
+        val mbc = DynamicsProcessing.Mbc(true, true, 3)
+        // Band 0: Centered Sub-bass & Bass (<120 Hz) identical across L/R for maximum punch
+        mbc.setBand(
+            0,
+            DynamicsProcessing.MbcBand(
+                true,
+                120f,
+                8f,
+                90f,
+                3.2f,
+                -16.0f,
+                4.0f,
+                -90.0f,
+                1.0f,
+                0.0f,
+                1.5f
+            )
+        )
+        // Band 1: Midrange (120 Hz - 4000 Hz)
+        mbc.setBand(
+            1,
+            DynamicsProcessing.MbcBand(
+                true, 4000f, 15f, 120f, 1.4f, -12f, 6f, -90f, 1f, 0f, 0f
+            )
+        )
+        // Band 2: Highs (>4000 Hz)
+        mbc.setBand(
+            2,
+            DynamicsProcessing.MbcBand(
+                true, 20000f, 10f, 80f, 1.5f, -10f, 6f, -90f, 1f, 0f, 0f
+            )
+        )
+        builder.setMbcByChannelIndex(0, mbc)
+        builder.setMbcByChannelIndex(1, mbc)
+
+        val flatPostEq = buildSmartStereoPostEq(channelIndex = 0, active = false)
+        builder.setPostEqByChannelIndex(0, flatPostEq)
+        builder.setPostEqByChannelIndex(1, flatPostEq)
+
+        val limiter = DynamicsProcessing.Limiter(
+            true,   // inUse
+            true,   // enabled
+            0,      // linkGroup 0 links L/R limiter gain reduction to preserve stereo image
+            1.0f,   // attackTime ms
+            60.0f,  // releaseTime ms
+            10.0f,  // ratio
+            -1.0f,  // threshold dB
+            0.0f    // postGain dB
+        )
+        builder.setLimiterByChannelIndex(0, limiter)
+        builder.setLimiterByChannelIndex(1, limiter)
+
+        return builder.build()
+    }
+
+    /**
+     * Multi-channel PostEq stage for Smart Stereo:
+     * - Band 0 (<=120 Hz): strictly 0.0 dB on BOTH channels so low-end stays rock-solid & centered.
+     * - Bands 1..3 (2 kHz, 4 kHz, 8 kHz): complementary inter-aural micro-shaping on headphone profiles
+     *   to widen mid/high soundstage without hollowing out vocals or destabilizing bass.
+     */
+    private fun buildSmartStereoPostEq(channelIndex: Int, active: Boolean): DynamicsProcessing.Eq {
+        val postEq = DynamicsProcessing.Eq(true, active, 4)
+        val isLeft = channelIndex == 0
+        val gain120Hz = 0.0f // Always centered <120 Hz
+        val gain2kHz = if (!active) 0f else if (isLeft) 0.9f else -0.55f
+        val gain4kHz = if (!active) 0f else if (isLeft) -0.55f else 0.95f
+        val gain8kHz = if (!active) 0f else if (isLeft) 0.85f else -0.45f
+
+        postEq.setBand(0, DynamicsProcessing.EqBand(true, 120f, gain120Hz))
+        postEq.setBand(1, DynamicsProcessing.EqBand(true, 2000f, gain2kHz))
+        postEq.setBand(2, DynamicsProcessing.EqBand(true, 4000f, gain4kHz))
+        postEq.setBand(3, DynamicsProcessing.EqBand(true, 8000f, gain8kHz))
+        return postEq
+    }
+
+    private fun pushParametersToHardware(
+        bands: FloatArray,
+        inputGainDb: Float,
+        mbcEnabled: Boolean,
+        mbcThresholdDb: Float,
+        mbcRatio: Float,
+        mbcLowPostGainDb: Float,
+        limiterEnabled: Boolean,
+        smartStereoActive: Boolean
+    ) {
+        synchronized(lock) {
+            val dp = dynamicsProcessing ?: return
+            try {
+                // Identical input gain on L & R to keep low-end phase & center image intact
+                dp.setInputGainbyChannel(0, inputGainDb)
+                dp.setInputGainbyChannel(1, inputGainDb)
+
+                val preEqLeft = DynamicsProcessing.Eq(true, true, 10)
+                val preEqRight = DynamicsProcessing.Eq(true, true, 10)
+                for (i in 0 until 10) {
+                    val gain = bands[i]
+                    preEqLeft.setBand(i, DynamicsProcessing.EqBand(true, EQ_FREQUENCIES_HZ[i], gain))
+                    preEqRight.setBand(i, DynamicsProcessing.EqBand(true, EQ_FREQUENCIES_HZ[i], gain))
+                }
+                dp.setPreEqByChannelIndex(0, preEqLeft)
+                dp.setPreEqByChannelIndex(1, preEqRight)
+
+                val mbc = DynamicsProcessing.Mbc(true, mbcEnabled, 3)
+                mbc.setBand(
+                    0,
+                    DynamicsProcessing.MbcBand(
+                        mbcEnabled,
+                        120f,
+                        8f,
+                        90f,
+                        mbcRatio,
+                        mbcThresholdDb,
+                        4.0f,
+                        -90.0f,
+                        1.0f,
+                        0.0f,
+                        mbcLowPostGainDb
+                    )
+                )
+                mbc.setBand(
+                    1,
+                    DynamicsProcessing.MbcBand(
+                        mbcEnabled, 4000f, 15f, 120f, 1.3f, -12f, 6f, -90f, 1f, 0f, 0f
+                    )
+                )
+                mbc.setBand(
+                    2,
+                    DynamicsProcessing.MbcBand(
+                        mbcEnabled, 20000f, 10f, 80f, 1.4f, -10f, 6f, -90f, 1f, 0f, 0f
+                    )
+                )
+                dp.setMbcByChannelIndex(0, mbc)
+                dp.setMbcByChannelIndex(1, mbc)
+
+                // Multi-channel Smart Stereo aperture (2 kHz - 8 kHz) on headphones only
+                dp.setPostEqByChannelIndex(0, buildSmartStereoPostEq(channelIndex = 0, active = smartStereoActive))
+                dp.setPostEqByChannelIndex(1, buildSmartStereoPostEq(channelIndex = 1, active = smartStereoActive))
+
+                val limiter = DynamicsProcessing.Limiter(
+                    true,
+                    limiterEnabled,
+                    0,
+                    1.0f,
+                    60.0f,
+                    10.0f,
+                    -1.0f,
+                    0.0f
+                )
+                dp.setLimiterByChannelIndex(0, limiter)
+                dp.setLimiterByChannelIndex(1, limiter)
+            } catch (t: Throwable) {
+                Log.w(TAG, "DynamicsProcessing session invalidated during update; safely detaching: ${t.message}")
+                releaseInternal()
+                _telemetry.value = _telemetry.value.copy(
+                    isAttachedToHardware = false,
+                    statusMessage = "Sesión de audio reiniciada · esperando reconexión"
+                )
+            }
+        }
+    }
+
+    fun release() {
+        transitionJob?.cancel()
+        synchronized(lock) {
+            releaseInternal()
+        }
+    }
+
+    private fun releaseInternal() {
+        val dp = dynamicsProcessing
+        dynamicsProcessing = null
+        currentSessionId = -1
+        if (dp != null) {
+            try {
+                dp.enabled = false
+            } catch (t: Throwable) {
+                Log.w(TAG, "Error disabling DynamicsProcessing during release", t)
+            }
+            try {
+                dp.release()
+            } catch (t: Throwable) {
+                Log.w(TAG, "Error releasing DynamicsProcessing native handle", t)
+            }
+        }
+    }
+
+    companion object {
+        val FACTORY_LIBERTY_4_NC = FactoryHardwareProfile(
+            id = HardwareProfileIds.SOUNDCORE_LIBERTY_4_NC,
+            name = "Soundcore Liberty 4 NC",
+            subtitle = "Auto-activado para Liberty 4 NC · Subgrave profundo y detalle · Pre-amp -6.5 dB",
+            matchKeywordsCsv = "liberty 4 nc,liberty 4,soundcore,l4nc,liberty",
+            bandsDb = floatArrayOf(4.5f, 3.0f, -4.5f, -1.5f, 0.5f, 1.2f, 2.5f, 5.0f, -3.5f, 4.0f),
+            inputGainDb = -6.5f,
+            mbcLowFreqActive = true,
+            mbcThresholdDb = -16.0f,
+            mbcRatio = 3.2f,
+            highPassCut31Hz = false
+        )
+
+        val FACTORY_BLUETOOTH_SPEAKER_BASS_PUNCH = FactoryHardwareProfile(
+            id = HardwareProfileIds.BLUETOOTH_SPEAKER_BASS,
+            name = "Bocina Bluetooth Bass Punch",
+            subtitle = "Por defecto para bocinas externas · Corte 31 Hz · Pegada 62–125 Hz · Pre-amp -6.5 dB",
+            matchKeywordsCsv = "jbl,bose,sony srs,boombox,charge,flip,xtreme,bocina,speaker,tribit,marshall,motion,soundlink",
+            bandsDb = floatArrayOf(-6.0f, 5.5f, 3.5f, -2.0f, 0.0f, 0.5f, 1.5f, 2.5f, 2.5f, 1.5f),
+            inputGainDb = -6.5f,
+            mbcLowFreqActive = true,
+            mbcThresholdDb = -14.0f,
+            mbcRatio = 4.5f,
+            highPassCut31Hz = true
+        )
+
+        val FACTORY_NEUTRAL_FLAT = FactoryHardwareProfile(
+            id = HardwareProfileIds.NEUTRAL_CUSTOM,
+            name = "Neutro / Plano",
+            subtitle = "Respuesta plana de referencia (0 dB) para cualquier audífono o salida",
+            matchKeywordsCsv = "",
+            bandsDb = floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
+            inputGainDb = 0f,
+            mbcLowFreqActive = true,
+            mbcThresholdDb = -18.0f,
+            mbcRatio = 2.5f,
+            highPassCut31Hz = false
+        )
+
+        val FACTORY_HARDWARE_PROFILES: List<FactoryHardwareProfile> = listOf(
+            FACTORY_LIBERTY_4_NC,
+            FACTORY_BLUETOOTH_SPEAKER_BASS_PUNCH,
+            FACTORY_NEUTRAL_FLAT
+        )
+
+        val CINE_Y_SERIES_BANDS_DB: FloatArray =
+            floatArrayOf(5.0f, 3.5f, -2.0f, -1.0f, 0.0f, 1.5f, 3.5f, 4.0f, -1.0f, 2.0f)
+
+        const val CINE_Y_SERIES_PREAMP_DB: Float = -6.0f
+
+        fun getFactoryProfile(profileId: String): FactoryHardwareProfile =
+            FACTORY_HARDWARE_PROFILES.firstOrNull { it.id == profileId } ?: FACTORY_NEUTRAL_FLAT
+    }
+}

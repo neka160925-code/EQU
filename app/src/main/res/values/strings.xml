@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BassAI EQ</string>
+    <string name="app_subtitle">DSP Híbrido · IA + Offline</string>
+    <string name="tab_studio">Estudio</string>
+    <string name="tab_presets">Perfiles</string>
+    <string name="tab_memory">Memoria</string>
+    <string name="tab_settings">Ajustes</string>
+    <string name="status_dsp_active">DSP ACTIVO</string>
+    <string name="status_dsp_standby">EN ESPERA</string>
+    <string name="status_dsp_bypassed">BYPASS</string>
+    <string name="source_ai_online">IA Online</string>
+    <string name="source_offline_cache">Memoria Offline</string>
+    <string name="source_artist_cache">Artista Offline</string>
+    <string name="source_keyword_offline">Regla Offline</string>
+    <string name="source_manual_preset">Preset Manual</string>
+    <string name="strict_offline_title">Modo Offline Estricto</string>
+    <string name="strict_offline_desc">Bloquea consultas de IA para no usar datos móviles</string>
+    <string name="global_mode_title">Modo Global (Sesión 0)</string>
+    <string name="global_mode_desc">Respaldo cuando Spotify o YouTube no emiten sesión dedicada</string>
+    <string name="extra_bass_label">Bajos Extra</string>
+    <string name="preamp_label">Pre-Amp Auto</string>
+    <string name="mbc_label">MBC Bajos &lt;150 Hz</string>
+    <string name="limiter_label">Limitador -1 dB</string>
+    <string name="save_preset_action">Guardar perfil</string>
+    <string name="export_json_action">Exportar JSON</string>
+    <string name="import_json_action">Importar JSON</string>
+    <string name="analyze_track_action">Analizar pista</string>
+    <string name="notification_channel_name">Motor DSP BassAI EQ</string>
+    <string name="notification_channel_desc">Mantiene activo el ecualizador dinámico DynamicsProcessing</string>
+    <string name="notification_service_title">BassAI EQ activo</string>
+    <string name="cd_toggle_dsp">Activar o desactivar el motor de ecualización DSP</string>
+    <string name="cd_refresh_bt">Actualizar dispositivos Bluetooth conectados</string>
+    <string name="cd_save_preset">Guardar ecualización actual como perfil personalizado</string>
+    <string name="cd_delete_item">Eliminar elemento</string>
+    <string name="cd_studio_banner">Onda acústica decorativa del estudio DSP BassAI EQ</string>
+    <string name="paste_curve_clipboard_action">Pegar curva desde portapapeles</string>
+    <string name="cd_share_preset">Compartir preset en texto compacto</string>
+    <string name="widget_label">BassAI EQ · Control DSP</string>
+    <string name="widget_description">Cambia de perfil EQ y activa o desactiva el refuerzo de bajos desde la pantalla de inicio</string>
+</resources>

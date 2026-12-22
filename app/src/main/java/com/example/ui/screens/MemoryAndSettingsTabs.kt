@@ -1,0 +1,859 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.data.local.ArtistProfileEntity
+import com.example.data.local.SongClassificationEntity
+import com.example.data.local.UserSettings
+import com.example.data.model.DecisionSource
+import com.example.data.model.EqCategory
+import com.example.ui.BassAiUiState
+import java.util.Locale
+
+@Composable
+fun MemoryTabContent(
+    uiState: BassAiUiState,
+    onReplaySong: (SongClassificationEntity) -> Unit,
+    onDeleteSong: (String) -> Unit,
+    onDeleteArtist: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var showArtists by rememberSaveable { mutableStateOf(false) }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Summary Stats Strip
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                MemoryStatCard(
+                    title = "Canciones Offline",
+                    count = uiState.songs.size.toString(),
+                    accent = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.weight(1f)
+                )
+                MemoryStatCard(
+                    title = "Artistas Aprendidos",
+                    count = uiState.artists.size.toString(),
+                    accent = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        // Segment Filter
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FilterChip(
+                    selected = !showArtists,
+                    onClick = { showArtists = false },
+                    label = { Text("Canciones (${uiState.songs.size})") },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.LibraryMusic, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    modifier = Modifier.testTag("memory_filter_songs")
+                )
+                FilterChip(
+                    selected = showArtists,
+                    onClick = { showArtists = true },
+                    label = { Text("Artistas (${uiState.artists.size})") },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Person, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    modifier = Modifier.testTag("memory_filter_artists")
+                )
+            }
+        }
+
+        if (!showArtists) {
+            if (uiState.songs.isEmpty()) {
+                item {
+                    EmptyMemoryCard(
+                        title = "Caché de canciones vacía",
+                        body = "Cada pista que analices en la pestaña Estudio o compartas desde Spotify/YouTube se guardará aquí en Room para aplicarse al instante sin internet."
+                    )
+                }
+            } else {
+                items(uiState.songs, key = { it.songKey }) { song ->
+                    SongMemoryCard(
+                        song = song,
+                        onReplay = { onReplaySong(song) },
+                        onDelete = { onDeleteSong(song.songKey) }
+                    )
+                }
+            }
+        } else {
+            if (uiState.artists.isEmpty()) {
+                item {
+                    EmptyMemoryCard(
+                        title = "Sin artistas registrados",
+                        body = "Cuando la IA clasifique canciones de un artista, BassAI EQ recordará su género dominante para futuras pistas offline."
+                    )
+                }
+            } else {
+                items(uiState.artists, key = { it.artistKey }) { artist ->
+                    ArtistMemoryCard(
+                        artist = artist,
+                        onDelete = { onDeleteArtist(artist.artistKey) }
+                    )
+                }
+            }
+        }
+
+        item { Spacer(modifier = Modifier.height(16.dp)) }
+    }
+}
+
+@Composable
+private fun MemoryStatCard(
+    title: String,
+    count: String,
+    accent: androidx.compose.ui.graphics.Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.medium,
+        modifier = modifier.border(1.dp, accent.copy(alpha = 0.35f), MaterialTheme.shapes.medium)
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Text(
+                text = count,
+                style = MaterialTheme.typography.headlineMedium,
+                color = accent
+            )
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun SongMemoryCard(
+    song: SongClassificationEntity,
+    onReplay: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val category = EqCategory.fromNameOrDefault(song.category)
+    val source = DecisionSource.fromNameOrDefault(song.source)
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), MaterialTheme.shapes.medium)
+            .clickable(onClick = onReplay)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = song.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = song.artist.ifBlank { "Artista no especificado" },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = category.shortBadge,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = source.labelEs,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                if (song.reason.isNotBlank()) {
+                    Text(
+                        text = song.reason,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = Icons.Rounded.Delete,
+                    contentDescription = stringResource(R.string.cd_delete_item),
+                    tint = MaterialTheme.colorScheme.error
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ArtistMemoryCard(
+    artist: ArtistProfileEntity,
+    onDelete: () -> Unit
+) {
+    val dominant = EqCategory.fromNameOrDefault(artist.dominantCategory)
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), MaterialTheme.shapes.medium)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = artist.displayName,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "Perfil predominante: ${dominant.displayName} (${artist.songCount} pistas)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = Icons.Rounded.Delete,
+                    contentDescription = stringResource(R.string.cd_delete_item),
+                    tint = MaterialTheme.colorScheme.error
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyMemoryCard(title: String, body: String) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.large,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f), MaterialTheme.shapes.large)
+    ) {
+        Column(
+            modifier = Modifier.padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.LibraryMusic,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.size(36.dp)
+            )
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = body,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SettingsTabContent(
+    uiState: BassAiUiState,
+    hasAudioVisualizerPermission: Boolean,
+    onToggleStrictOffline: (Boolean) -> Unit,
+    onToggleGlobalFallback: (Boolean) -> Unit,
+    onToggleMbc: (Boolean) -> Unit,
+    onToggleLimiter: (Boolean) -> Unit,
+    onToggleDynamicLoudness: (Boolean) -> Unit,
+    onToggleSmartStereo: (Boolean) -> Unit,
+    onSpotifyGainOffsetChanged: (Float) -> Unit,
+    onYoutubeGainOffsetChanged: (Float) -> Unit,
+    onResetPerAppGainOffsets: () -> Unit,
+    onTileModeChanged: (String) -> Unit,
+    onAddPackage: (String) -> Unit,
+    onRemovePackage: (String) -> Unit,
+    onRequestPermissions: () -> Unit,
+    onRequestAudioPermission: () -> Unit,
+    onOpenPermissionsWizard: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
+    onImportAutoEq: () -> Unit,
+    onExportJson: () -> Unit,
+    onImportJson: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var newPackageInput by rememberSaveable { mutableStateOf("") }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // DSP Engine Options
+        item {
+            SettingsCardContainer(title = "Motor DSP y Sesión de Audio") {
+                SettingToggleRow(
+                    title = stringResource(R.string.strict_offline_title),
+                    subtitle = stringResource(R.string.strict_offline_desc),
+                    checked = uiState.settings.strictOfflineMode,
+                    onCheckedChange = onToggleStrictOffline,
+                    testTag = "settings_strict_offline_switch"
+                )
+                SettingToggleRow(
+                    title = stringResource(R.string.global_mode_title),
+                    subtitle = stringResource(R.string.global_mode_desc),
+                    checked = uiState.settings.globalFallbackMode,
+                    onCheckedChange = onToggleGlobalFallback,
+                    testTag = "settings_global_mode_switch"
+                )
+                SettingToggleRow(
+                    title = "Procesamiento Estéreo Inteligente",
+                    subtitle = "Mantiene bajos <120 Hz centrados con pegada y abre 2–8 kHz en perfiles de audífonos",
+                    checked = uiState.settings.smartStereoEnabled,
+                    onCheckedChange = onToggleSmartStereo,
+                    testTag = "settings_smart_stereo_switch"
+                )
+                SettingToggleRow(
+                    title = "Compresor Multibanda (MBC <120 Hz)",
+                    subtitle = "Mantiene subgraves potentes sin que las bocinas bajen el volumen",
+                    checked = uiState.settings.mbcEnabled,
+                    onCheckedChange = onToggleMbc,
+                    testTag = "settings_mbc_switch"
+                )
+                SettingToggleRow(
+                    title = "Limitador Maestro (-1.0 dB · 10:1)",
+                    subtitle = "Evita saturación y recorte digital al final de la cadena",
+                    checked = uiState.settings.limiterEnabled,
+                    onCheckedChange = onToggleLimiter,
+                    testTag = "settings_limiter_switch"
+                )
+                SettingToggleRow(
+                    title = "Loudness Adaptativo (Fletcher-Munson · ${uiState.dspTelemetry.volumePercent}%)",
+                    subtitle = String.format(
+                        Locale.US,
+                        "Escala 31/62 Hz: hasta +4.0 dB bajo 35%% y atenúa sobre 75%% (activo: %+.1f dB)",
+                        uiState.dspTelemetry.loudnessBoostDb
+                    ),
+                    checked = uiState.settings.dynamicLoudnessEnabled,
+                    onCheckedChange = onToggleDynamicLoudness,
+                    testTag = "settings_loudness_switch"
+                )
+                Text(
+                    text = "Reconector AudioPlaybackCallback activo · Reconexiones automáticas: ${uiState.dspTelemetry.reconnectionsCount}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
+        }
+
+        // Per-App Volume Gain Compensation (Spotify vs YouTube)
+        item {
+            SettingsCardContainer(title = "Compensación de Volumen por App") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Iguala el volumen base entre Spotify y YouTube automáticamente al cambiar de plataforma.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = onResetPerAppGainOffsets,
+                        modifier = Modifier.testTag("reset_app_gain_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.RestartAlt,
+                            contentDescription = "Restablecer ganancias",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("0 dB")
+                    }
+                }
+
+                // Spotify Gain Slider
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Spotify (com.spotify.music)",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = String.format(Locale.US, "%+.1f dB", uiState.settings.spotifyGainOffsetDb),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Slider(
+                        value = uiState.settings.spotifyGainOffsetDb,
+                        onValueChange = onSpotifyGainOffsetChanged,
+                        valueRange = -6f..6f,
+                        steps = 23,
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.primary,
+                            activeTrackColor = MaterialTheme.colorScheme.primary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("spotify_gain_offset_slider")
+                    )
+                }
+
+                // YouTube Gain Slider
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "YouTube (com.google.android.youtube)",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = String.format(Locale.US, "%+.1f dB", uiState.settings.youtubeGainOffsetDb),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                    Slider(
+                        value = uiState.settings.youtubeGainOffsetDb,
+                        onValueChange = onYoutubeGainOffsetChanged,
+                        valueRange = -6f..6f,
+                        steps = 23,
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.secondary,
+                            activeTrackColor = MaterialTheme.colorScheme.secondary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("youtube_gain_offset_slider")
+                    )
+                }
+            }
+        }
+
+        // Quick Settings Tile Configuration
+        item {
+            SettingsCardContainer(title = "Mosaico en Ajustes Rápidos (Quick Settings)") {
+                Text(
+                    text = "Añade el mosaico 'BassAI EQ' en tu barra de estado de Android y elige su acción con un toque:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = uiState.settings.tileActionMode == UserSettings.TILE_MODE_TOGGLE_DSP,
+                        onClick = { onTileModeChanged(UserSettings.TILE_MODE_TOGGLE_DSP) },
+                        label = { Text("Activar / Apagar DSP") },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("tile_mode_toggle")
+                    )
+                    FilterChip(
+                        selected = uiState.settings.tileActionMode == UserSettings.TILE_MODE_CYCLE_PRESET,
+                        onClick = { onTileModeChanged(UserSettings.TILE_MODE_CYCLE_PRESET) },
+                        label = { Text("Cambiar Perfil") },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("tile_mode_cycle")
+                    )
+                }
+            }
+        }
+
+        // Monitored Audio Apps Filter
+        item {
+            SettingsCardContainer(title = "Apps Filtradas por Sesión de Audio") {
+                Text(
+                    text = "BassAI EQ vincula DynamicsProcessing a la sesión dedicada de estas aplicaciones.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    uiState.settings.monitoredPackages.sorted().forEach { pkg ->
+                        val isCore = pkg == "com.spotify.music" || pkg == "com.google.android.youtube"
+                        InputChip(
+                            selected = true,
+                            onClick = { if (!isCore) onRemovePackage(pkg) },
+                            label = {
+                                Text(
+                                    text = when (pkg) {
+                                        "com.spotify.music" -> "Spotify"
+                                        "com.google.android.youtube" -> "YouTube"
+                                        else -> pkg
+                                    },
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            },
+                            trailingIcon = if (!isCore) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Quitar $pkg",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            } else {
+                                null
+                            }
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = newPackageInput,
+                        onValueChange = { newPackageInput = it },
+                        label = { Text("Agregar paquete (ej. com.aspiro.tidal)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("add_package_input")
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            onAddPackage(newPackageInput)
+                            newPackageInput = ""
+                        },
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("add_package_button")
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = "Agregar app")
+                    }
+                }
+            }
+        }
+
+        // Background Monitor Service & Runtime Permissions
+        item {
+            SettingsCardContainer(title = "Monitor Automático (MediaSession) y Permisos") {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = if (uiState.liveState.isNotificationAccessGranted) {
+                            Icons.Rounded.Shield
+                        } else {
+                            Icons.Rounded.NotificationsActive
+                        },
+                        contentDescription = null,
+                        tint = if (uiState.liveState.isNotificationAccessGranted) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.tertiary
+                        }
+                    )
+                    Text(
+                        text = when {
+                            uiState.liveState.isServiceRunning ->
+                                "MediaMonitorService conectado · Detectando Spotify y YouTube automáticamente"
+                            uiState.liveState.isNotificationAccessGranted ->
+                                "Permiso concedido · Reconectando MediaSessionManager..."
+                            else ->
+                                "Concede Acceso a Notificaciones para leer Título y Artista automáticamente en segundo plano"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = onOpenNotificationSettings,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("open_notification_access_button")
+                    ) {
+                        Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Acceso Notif.")
+                    }
+                    OutlinedButton(
+                        onClick = onRequestPermissions,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("request_permissions_button")
+                    ) {
+                        Icon(Icons.Rounded.Bluetooth, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Permisos BT")
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = onRequestAudioPermission,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("request_visualizer_permission_button")
+                ) {
+                    Icon(Icons.Rounded.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (hasAudioVisualizerPermission) {
+                            "Analizador de Espectro RTA y LED activos"
+                        } else {
+                            "Activar permiso Audio (Espectro RTA + LED)"
+                        }
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onOpenPermissionsWizard,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("open_permissions_wizard_button")
+                ) {
+                    Icon(Icons.Rounded.Shield, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Asistente de Permisos (Android 12–15+)")
+                }
+            }
+        }
+
+        // AutoEQ (.txt) Parametric / GraphicEQ Importer in Settings
+        item {
+            SettingsCardContainer(title = "Importador de Curvas AutoEQ (.txt)") {
+                Text(
+                    text = "Carga mediciones paramétricas (PK/LSC/HSC con Q) o GraphicEQ de AutoEQ (como Soundcore Liberty 4 NC) y guárdalas como perfil base de hardware.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Button(
+                    onClick = onImportAutoEq,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_import_autoeq_button")
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Cargar archivo AutoEQ (.txt)")
+                }
+            }
+        }
+
+        // Backup Quick Section
+        item {
+            SettingsCardContainer(title = "Copia de Seguridad (JSON Local)") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = onExportJson,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                    ) {
+                        Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Exportar")
+                    }
+                    OutlinedButton(
+                        onClick = onImportJson,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Importar")
+                    }
+                }
+            }
+        }
+
+        item { Spacer(modifier = Modifier.height(16.dp)) }
+    }
+}
+
+@Composable
+private fun SettingsCardContainer(
+    title: String,
+    content: @Composable () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.large,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f), MaterialTheme.shapes.large)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            content()
+        }
+    }
+}
+
+@Composable
+private fun SettingToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    testTag: String
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag(testTag)
+        )
+    }
+}

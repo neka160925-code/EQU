@@ -1,0 +1,6 @@
+{
+  "name": "BassAI EQ",
+  "description": "Ecualizador dinámico híbrido con DSP nativo, perfiles Bluetooth, caché offline en Room y clasificación inteligente con IA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

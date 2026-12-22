@@ -1,0 +1,977 @@
+package com.example.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Album
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BluetoothAudio
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.Hearing
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Speaker
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.data.local.EqPresetEntity
+import com.example.data.model.DecisionSource
+import com.example.dsp.AudioTransportType
+import com.example.dsp.SpectrumMeterState
+import com.example.ui.BassAiUiState
+import com.example.ui.components.TenBandEqualizerDeck
+import com.example.ui.components.bassReactiveAccentColor
+import com.example.ui.components.computeBassIntensity
+
+@Composable
+fun StudioTabContent(
+    uiState: BassAiUiState,
+    spectrumState: SpectrumMeterState,
+    onToggleDsp: (Boolean) -> Unit,
+    onToggleStrictOffline: (Boolean) -> Unit,
+    onToggleDynamicLoudness: (Boolean) -> Unit,
+    onRefreshBluetooth: () -> Unit,
+    onSelectPreset: (Long?) -> Unit,
+    onBandChanged: (Int, Float) -> Unit,
+    onSubBassKnobChanged: (Float) -> Unit,
+    onPunchKnobChanged: (Float) -> Unit,
+    onMomentaryBypassChanged: (Boolean) -> Unit,
+    onExtraBassChanged: (Float) -> Unit,
+    onRequestAudioPermission: () -> Unit,
+    onResetFlat: () -> Unit,
+    onOpenSavePresetDialog: () -> Unit,
+    onAnalyzeTrack: (String, String) -> Unit,
+    onDismissAiError: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var trackTitleInput by rememberSaveable { mutableStateOf("") }
+    var trackArtistInput by rememberSaveable { mutableStateOf("") }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        // 1. Immersive OLED "Now Playing" Card with Blurred Album Art
+        item {
+            ImmersiveNowPlayingCard(
+                uiState = uiState,
+                onToggleDsp = onToggleDsp,
+                onRefreshBluetooth = onRefreshBluetooth
+            )
+        }
+
+        // 1b. Notification Listener Permission Banner for automatic MediaSession detection
+        if (!uiState.liveState.isNotificationAccessGranted) {
+            item {
+                NotificationAccessBannerCard(onOpenSettings = onOpenNotificationSettings)
+            }
+        }
+
+        // 2. Strict Offline & Fletcher-Munson Adaptive Loudness Quick Switches
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                StrictOfflineToggleCard(
+                    strictOffline = uiState.settings.strictOfflineMode,
+                    isOnline = uiState.liveState.isOnline,
+                    onToggle = onToggleStrictOffline
+                )
+                AdaptiveLoudnessToggleCard(
+                    enabled = uiState.settings.dynamicLoudnessEnabled,
+                    volumePercent = uiState.dspTelemetry.volumePercent,
+                    loudnessBoostDb = uiState.dspTelemetry.loudnessBoostDb,
+                    onToggle = onToggleDynamicLoudness
+                )
+            }
+        }
+
+        // 3. AI Error Banner (Transparent propagation per Firebase AI Logic contract)
+        item {
+            AnimatedVisibility(visible = !uiState.liveState.aiErrorMessage.isNullOrBlank()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_error_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                        Text(
+                            text = uiState.liveState.aiErrorMessage.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = onDismissAiError) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Cerrar aviso de error",
+                                tint = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Quick Presets Horizontal Carousel
+        item {
+            QuickPresetCarousel(
+                presets = uiState.presets,
+                selectedManualPresetId = uiState.settings.manualPresetId,
+                onSelectPreset = onSelectPreset
+            )
+        }
+
+        // 5. Interactive OLED Studio Console (Bezier Curve + Live FFT + Limiter LED + A/B Bypass + Knobs + 10-Band EQ)
+        item {
+            TenBandEqualizerDeck(
+                userBandsDb = uiState.liveState.currentUserBandsDb,
+                telemetry = uiState.dspTelemetry,
+                spectrumState = spectrumState,
+                limiterEnabled = uiState.settings.limiterEnabled,
+                extraBassDb = uiState.settings.extraBassDb,
+                onBandChanged = onBandChanged,
+                onSubBassKnobChanged = onSubBassKnobChanged,
+                onPunchKnobChanged = onPunchKnobChanged,
+                onMomentaryBypassChanged = onMomentaryBypassChanged,
+                onExtraBassChanged = onExtraBassChanged,
+                onRequestAudioPermission = onRequestAudioPermission,
+                onResetFlat = onResetFlat,
+                onSavePresetClick = onOpenSavePresetDialog
+            )
+        }
+
+        // 6. Hybrid Track Analyzer (Room -> Artist -> Gemini AI -> Offline Keywords)
+        item {
+            HybridTrackAnalyzerCard(
+                titleInput = trackTitleInput,
+                artistInput = trackArtistInput,
+                isAnalyzing = uiState.liveState.isAnalyzingAi,
+                strictOffline = uiState.settings.strictOfflineMode,
+                onTitleChange = { trackTitleInput = it },
+                onArtistChange = { trackArtistInput = it },
+                onAnalyzeClick = {
+                    onAnalyzeTrack(trackTitleInput, trackArtistInput)
+                }
+            )
+        }
+
+        item { Spacer(modifier = Modifier.height(16.dp)) }
+    }
+}
+
+@Composable
+private fun ImmersiveNowPlayingCard(
+    uiState: BassAiUiState,
+    onToggleDsp: (Boolean) -> Unit,
+    onRefreshBluetooth: () -> Unit
+) {
+    val live = uiState.liveState
+    val dspEnabled = uiState.settings.dspEnabled
+    val isBypassed = uiState.dspTelemetry.isMomentaryBypassed
+
+    val bassIntensity = remember(uiState.dspTelemetry.appliedBandsDb) {
+        computeBassIntensity(uiState.dspTelemetry.appliedBandsDb)
+    }
+    val dynamicAccent = bassReactiveAccentColor(bassIntensity)
+    val albumBitmap = remember(live.albumArtBitmap) { live.albumArtBitmap?.asImageBitmap() }
+
+    val (sourceColor, sourceBg, sourceIcon) = when (live.decisionSource) {
+        DecisionSource.AI_ONLINE -> Triple(
+            MaterialTheme.colorScheme.secondary,
+            MaterialTheme.colorScheme.secondaryContainer,
+            Icons.Rounded.AutoAwesome
+        )
+        DecisionSource.ROOM_SONG_CACHE,
+        DecisionSource.ROOM_ARTIST_CACHE,
+        DecisionSource.KEYWORD_OFFLINE -> Triple(
+            MaterialTheme.colorScheme.tertiary,
+            MaterialTheme.colorScheme.tertiaryContainer,
+            Icons.Rounded.Memory
+        )
+        DecisionSource.MANUAL_PRESET -> Triple(
+            MaterialTheme.colorScheme.primary,
+            MaterialTheme.colorScheme.primaryContainer,
+            Icons.Rounded.Tune
+        )
+    }
+
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = 1.dp,
+                brush = Brush.linearGradient(
+                    colors = if (dspEnabled && !isBypassed) {
+                        listOf(
+                            dynamicAccent.copy(alpha = 0.7f),
+                            MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f),
+                            MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                        )
+                    } else {
+                        listOf(MaterialTheme.colorScheme.outline, MaterialTheme.colorScheme.outline)
+                    }
+                ),
+                shape = MaterialTheme.shapes.large
+            )
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            // Blurred Album Art background (METADATA_KEY_ALBUM_ART) or ambient OLED studio banner
+            if (albumBitmap != null) {
+                Image(
+                    bitmap = albumBitmap,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    alpha = 0.42f,
+                    modifier = Modifier
+                        .matchParentSize()
+                        .blur(26.dp)
+                )
+            } else {
+                Image(
+                    painter = painterResource(id = R.drawable.img_dsp_header_1797962383384),
+                    contentDescription = stringResource(R.string.cd_studio_banner),
+                    contentScale = ContentScale.Crop,
+                    alpha = 0.25f,
+                    modifier = Modifier
+                        .matchParentSize()
+                        .blur(8.dp)
+                )
+            }
+
+            // Dynamic OLED Dark Studio gradient scrim reactive to bass intensity
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                MaterialTheme.colorScheme.background.copy(alpha = 0.58f),
+                                dynamicAccent.copy(alpha = if (dspEnabled) 0.10f else 0.02f),
+                                MaterialTheme.colorScheme.surface.copy(alpha = 0.96f)
+                            )
+                        )
+                    )
+            )
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                // Top Status Badges + Power Button
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            color = sourceBg.copy(alpha = 0.92f),
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier.testTag("decision_source_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = sourceIcon,
+                                    contentDescription = null,
+                                    tint = sourceColor,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = live.decisionSource.labelEs,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = sourceColor,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
+                        Surface(
+                            color = when {
+                                isBypassed -> MaterialTheme.colorScheme.tertiaryContainer
+                                dspEnabled -> dynamicAccent.copy(alpha = 0.18f)
+                                else -> MaterialTheme.colorScheme.surfaceContainerHighest
+                            },
+                            shape = RoundedCornerShape(50)
+                        ) {
+                            Text(
+                                text = when {
+                                    isBypassed -> "BYPASS A/B"
+                                    dspEnabled -> stringResource(R.string.status_dsp_active)
+                                    else -> stringResource(R.string.status_dsp_bypassed)
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = when {
+                                    isBypassed -> MaterialTheme.colorScheme.tertiary
+                                    dspEnabled -> dynamicAccent
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = { onToggleDsp(!dspEnabled) },
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(
+                                if (dspEnabled) dynamicAccent
+                                else MaterialTheme.colorScheme.surfaceContainerHighest
+                            )
+                            .testTag("dsp_power_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PowerSettingsNew,
+                            contentDescription = stringResource(R.string.cd_toggle_dsp),
+                            tint = if (dspEnabled) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                }
+
+                // Now Playing Row: Album Cover Art Thumbnail + Track Info + Active EQ Profile
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(68.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                            .border(
+                                1.dp,
+                                dynamicAccent.copy(alpha = 0.55f),
+                                RoundedCornerShape(14.dp)
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (albumBitmap != null) {
+                            Image(
+                                bitmap = albumBitmap,
+                                contentDescription = "Carátula de ${live.currentTrackTitle}",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Album,
+                                contentDescription = "Carátula de reproducción",
+                                tint = dynamicAccent,
+                                modifier = Modifier.size(34.dp)
+                            )
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Text(
+                            text = if (live.currentTrackTitle.isNotBlank()) {
+                                live.currentTrackTitle
+                            } else {
+                                live.activeProfileLabel
+                            },
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = when {
+                                live.currentTrackArtist.isNotBlank() ->
+                                    "${live.currentTrackArtist} · ${live.activeProfileLabel}"
+                                live.isNotificationAccessGranted ->
+                                    "Escuchando Spotify y YouTube automáticamente..."
+                                else ->
+                                    "Activa Acceso a Notificaciones para lectura en vivo"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = dynamicAccent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = live.decisionReason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                // Detected App + Bluetooth Hardware Output Strip
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.88f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
+                                RoundedCornerShape(12.dp)
+                            )
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                            Text(
+                                text = "APP / SESIÓN",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = live.detectedAppLabel,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    val deviceIcon = when (live.connectedDevice.transportType) {
+                        AudioTransportType.BLUETOOTH_A2DP,
+                        AudioTransportType.BLUETOOTH_LE -> Icons.Rounded.BluetoothAudio
+                        AudioTransportType.WIRED_HEADSET -> Icons.Rounded.Headphones
+                        AudioTransportType.INTERNAL_SPEAKER -> Icons.Rounded.Speaker
+                    }
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.88f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1.35f)
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f),
+                                RoundedCornerShape(12.dp)
+                            )
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = deviceIcon,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = live.activeHardwareProfile?.name ?: "Perfil Neutro",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = live.connectedDevice.deviceName,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(
+                                onClick = onRefreshBluetooth,
+                                modifier = Modifier.testTag("refresh_bluetooth_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = stringResource(R.string.cd_refresh_bt),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NotificationAccessBannerCard(
+    onOpenSettings: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.secondary.copy(alpha = 0.65f),
+                MaterialTheme.shapes.medium
+            )
+            .clickable(onClick = onOpenSettings)
+            .testTag("notification_access_banner")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.NotificationsActive,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.size(24.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Activar detección automática (MediaSession)",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "Toca aquí para conceder acceso a notificaciones y leer carátulas, canciones y artistas de Spotify/YouTube",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Button(
+                onClick = onOpenSettings,
+                modifier = Modifier.testTag("grant_notification_access_button")
+            ) {
+                Text("Activar")
+            }
+        }
+    }
+}
+
+@Composable
+private fun StrictOfflineToggleCard(
+    strictOffline: Boolean,
+    isOnline: Boolean,
+    onToggle: (Boolean) -> Unit
+) {
+    Surface(
+        color = if (strictOffline) {
+            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                if (strictOffline) {
+                    MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)
+                } else {
+                    MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                },
+                MaterialTheme.shapes.medium
+            )
+            .clickable { onToggle(!strictOffline) }
+            .testTag("strict_offline_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.CloudOff,
+                contentDescription = null,
+                tint = if (strictOffline) {
+                    MaterialTheme.colorScheme.tertiary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.size(22.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.strict_offline_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = if (strictOffline) {
+                        "100% Offline: Room + Reglas locales sin usar datos"
+                    } else if (isOnline) {
+                        "Híbrido listo: Caché Room primero, IA solo en canciones nuevas"
+                    } else {
+                        "Sin red detectada: operando automáticamente 100% offline"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = strictOffline,
+                onCheckedChange = onToggle,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = MaterialTheme.colorScheme.onTertiary,
+                    checkedTrackColor = MaterialTheme.colorScheme.tertiary
+                ),
+                modifier = Modifier.testTag("strict_offline_switch")
+            )
+        }
+    }
+}
+
+@Composable
+private fun AdaptiveLoudnessToggleCard(
+    enabled: Boolean,
+    volumePercent: Int,
+    loudnessBoostDb: Float,
+    onToggle: (Boolean) -> Unit
+) {
+    Surface(
+        color = if (enabled) {
+            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.42f)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                if (enabled) {
+                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f)
+                } else {
+                    MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                },
+                MaterialTheme.shapes.medium
+            )
+            .clickable { onToggle(!enabled) }
+            .testTag("studio_loudness_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Hearing,
+                contentDescription = null,
+                tint = if (enabled) {
+                    MaterialTheme.colorScheme.secondary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.size(22.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Loudness Adaptativo (Fletcher-Munson)",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = if (enabled) {
+                        String.format(
+                            java.util.Locale.US,
+                            "Vol. %d%% · 31/62 Hz: %+.1f dB (+4 dB <35%% · protege >75%%)",
+                            volumePercent,
+                            loudnessBoostDb
+                        )
+                    } else {
+                        "Desactivado · Sin compensación de bajos por volumen"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = onToggle,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = MaterialTheme.colorScheme.onSecondary,
+                    checkedTrackColor = MaterialTheme.colorScheme.secondary
+                ),
+                modifier = Modifier.testTag("studio_loudness_switch")
+            )
+        }
+    }
+}
+
+@Composable
+private fun QuickPresetCarousel(
+    presets: List<EqPresetEntity>,
+    selectedManualPresetId: Long?,
+    onSelectPreset: (Long?) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Selector Rápido Offline",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = if (selectedManualPresetId == null) "Modo Híbrido Auto" else "Fijado",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.secondary
+            )
+        }
+
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("quick_presets_carousel")
+        ) {
+            item {
+                val autoSelected = selectedManualPresetId == null
+                FilterChip(
+                    selected = autoSelected,
+                    onClick = { onSelectPreset(null) },
+                    label = {
+                        Text(
+                            text = "Auto Híbrido",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.secondary,
+                        selectedLeadingIconColor = MaterialTheme.colorScheme.secondary
+                    ),
+                    modifier = Modifier.testTag("preset_chip_auto")
+                )
+            }
+
+            items(presets, key = { it.id }) { preset ->
+                val isSelected = selectedManualPresetId == preset.id
+                FilterChip(
+                    selected = isSelected,
+                    onClick = { onSelectPreset(preset.id) },
+                    label = {
+                        Text(
+                            text = preset.name,
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.primary
+                    ),
+                    modifier = Modifier.testTag("preset_chip_${preset.id}")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HybridTrackAnalyzerCard(
+    titleInput: String,
+    artistInput: String,
+    isAnalyzing: Boolean,
+    strictOffline: Boolean,
+    onTitleChange: (String) -> Unit,
+    onArtistChange: (String) -> Unit,
+    onAnalyzeClick: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.large,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.55f),
+                MaterialTheme.shapes.large
+            )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.secondary
+                )
+                Column {
+                    Text(
+                        text = "Analizador Híbrido Manual",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Prueba cualquier canción o artista en la cascada Room -> IA -> Reglas Offline",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = titleInput,
+                onValueChange = onTitleChange,
+                label = { Text("Título de canción o video") },
+                placeholder = { Text("Ej. Tití Me Preguntó / Phonk Remix / Podcast") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("track_title_input")
+            )
+
+            OutlinedTextField(
+                value = artistInput,
+                onValueChange = onArtistChange,
+                label = { Text("Artista o canal (opcional)") },
+                placeholder = { Text("Ej. Bad Bunny, Kordhell, The Wild Project") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("track_artist_input")
+            )
+
+            Button(
+                onClick = onAnalyzeClick,
+                enabled = !isAnalyzing && titleInput.isNotBlank(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("analyze_track_button")
+            ) {
+                if (isAnalyzing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Clasificando con motor híbrido...")
+                } else {
+                    Icon(
+                        imageVector = if (strictOffline) Icons.Rounded.Memory else Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (strictOffline) {
+                            "Clasificar Offline y Aplicar DSP"
+                        } else {
+                            "Analizar (Offline-First + IA)"
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
