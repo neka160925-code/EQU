@@ -46,7 +46,9 @@ import com.example.dsp.VolumeLoudnessMonitor
 import com.example.widget.BassAiAppWidgetProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -120,6 +122,14 @@ object BassAiEngineHub {
 
     @Volatile
     private var latestLoudness: LoudnessState = LoudnessState()
+
+    @Volatile
+    private var liveExtraBassOverrideDb: Float? = null
+    @Volatile
+    private var liveSpotifyGainOverrideDb: Float? = null
+    @Volatile
+    private var liveYoutubeGainOverrideDb: Float? = null
+    private var debouncedSyncJob: Job? = null
 
     private var hardwareProfilesCache: List<HardwareProfileEntity> = emptyList()
     private val openAppSessions = LinkedHashMap<Int, String>() // sessionId -> packageName
@@ -224,12 +234,22 @@ object BassAiEngineHub {
 
         scope.launch {
             preferencesRepository.settingsFlow.collect { settings ->
+                val prev = latestSettings
                 latestSettings = settings
+                liveExtraBassOverrideDb = null
+                liveSpotifyGainOverrideDb = null
+                liveYoutubeGainOverrideDb = null
                 dspManager.setEnabled(settings.dspEnabled)
                 refreshSessionAttachment()
-                recomputeHardwareAndDsp(smooth = true)
-                BassAiTileService.requestTileUpdate(appContext)
-                BassAiAppWidgetProvider.requestWidgetUpdate(appContext)
+                // Avoid redundant 1-second smooth ramp when only slider-persisted gains just landed in DataStore
+                val onlyGainSliderChanged = prev.dspEnabled == settings.dspEnabled &&
+                    prev.selectedHardwareProfileId == settings.selectedHardwareProfileId &&
+                    prev.mbcEnabled == settings.mbcEnabled &&
+                    prev.limiterEnabled == settings.limiterEnabled &&
+                    prev.smartStereoEnabled == settings.smartStereoEnabled &&
+                    prev.dynamicLoudnessEnabled == settings.dynamicLoudnessEnabled &&
+                    prev.manualPresetId == settings.manualPresetId
+                recomputeHardwareAndDsp(smooth = !onlyGainSliderChanged)
             }
         }
 
@@ -434,7 +454,8 @@ object BassAiEngineHub {
             decisionSource = DecisionSource.MANUAL_PRESET,
             activeProfileLabel = "Ajuste Personalizado"
         )
-        recomputeHardwareAndDsp(smooth = false)
+        applyLiveBandsFastPath(intArrayOf(bandIndex))
+        scheduleDebouncedDspSync()
     }
 
     /**
@@ -451,7 +472,8 @@ object BassAiEngineHub {
             decisionSource = DecisionSource.MANUAL_PRESET,
             activeProfileLabel = "Estudio Sub-Bass"
         )
-        recomputeHardwareAndDsp(smooth = false)
+        applyLiveBandsFastPath(intArrayOf(0, 1))
+        scheduleDebouncedDspSync()
     }
 
     /**
@@ -467,7 +489,53 @@ object BassAiEngineHub {
             decisionSource = DecisionSource.MANUAL_PRESET,
             activeProfileLabel = "Estudio Punch"
         )
-        recomputeHardwareAndDsp(smooth = false)
+        applyLiveBandsFastPath(intArrayOf(2))
+        scheduleDebouncedDspSync()
+    }
+
+    /**
+     * Fast-path in-memory Extra Bass drag update (updates 31/62/125 Hz + PreAmp directly
+     * on DynamicsProcessing without touching DataStore or Tile/Widget IPC per pixel).
+     */
+    fun updateExtraBassLive(db: Float) {
+        liveExtraBassOverrideDb = db.coerceIn(0f, 8f)
+        applyLiveBandsFastPath(intArrayOf(0, 1, 2))
+    }
+
+    /**
+     * Fast-path in-memory Spotify/YouTube per-app gain offset drag update (updates master inputGain directly).
+     */
+    fun updatePerAppGainLive(isSpotify: Boolean, db: Float) {
+        val clamped = db.coerceIn(-6f, 6f)
+        if (isSpotify) {
+            liveSpotifyGainOverrideDb = clamped
+        } else {
+            liveYoutubeGainOverrideDb = clamped
+        }
+        applyLiveBandsFastPath(intArrayOf())
+    }
+
+    /**
+     * Called when the user releases an EQ fader, rotary knob, or gain slider to flush
+     * secondary DSP state and refresh Quick Settings Tile / Home Widget once on Dispatchers.IO.
+     */
+    fun commitInteractiveDspChanges() {
+        debouncedSyncJob?.cancel()
+        scope.launch {
+            if (!initialized) return@launch
+            BassAiTileService.requestTileUpdate(appContext)
+            BassAiAppWidgetProvider.requestWidgetUpdate(appContext)
+        }
+    }
+
+    private fun scheduleDebouncedDspSync() {
+        debouncedSyncJob?.cancel()
+        debouncedSyncJob = scope.launch {
+            delay(350L)
+            if (!initialized) return@launch
+            BassAiTileService.requestTileUpdate(appContext)
+            BassAiAppWidgetProvider.requestWidgetUpdate(appContext)
+        }
     }
 
     fun setMomentaryBypass(bypassed: Boolean) {
@@ -596,11 +664,11 @@ object BassAiEngineHub {
         val label = state.detectedAppLabel
         return when {
             pkg == "com.spotify.music" || label.equals("Spotify", ignoreCase = true) ->
-                latestSettings.spotifyGainOffsetDb
+                liveSpotifyGainOverrideDb ?: latestSettings.spotifyGainOffsetDb
             pkg == "com.google.android.youtube" ||
                 pkg == "com.google.android.apps.youtube.music" ||
                 label.contains("YouTube", ignoreCase = true) ->
-                latestSettings.youtubeGainOffsetDb
+                liveYoutubeGainOverrideDb ?: latestSettings.youtubeGainOffsetDb
             else -> 0f
         }
     }
@@ -620,40 +688,61 @@ object BassAiEngineHub {
             device.transportType == AudioTransportType.BLUETOOTH_LE
     }
 
-    private fun recomputeHardwareAndDsp(smooth: Boolean) {
-        val state = _liveState.value
+    private fun resolveActiveHardwareProfile(state: LiveEngineState): HardwareProfileEntity? {
         val desiredHwId = if (latestSettings.selectedHardwareProfileId == HardwareProfileIds.AUTO) {
             state.connectedDevice.matchedHardwareProfileId
         } else {
             latestSettings.selectedHardwareProfileId
         }
-        val hwProfile = hardwareProfilesCache.firstOrNull { it.id == desiredHwId }
+        return hardwareProfilesCache.firstOrNull { it.id == desiredHwId }
             ?: hardwareProfilesCache.firstOrNull { it.id == HardwareProfileIds.NEUTRAL_CUSTOM }
+    }
+
+    private fun buildDspTargetProfile(
+        state: LiveEngineState,
+        hwProfile: HardwareProfileEntity?
+    ): DspTargetProfile {
+        val loudness31 = if (latestSettings.dynamicLoudnessEnabled) latestLoudness.boost31HzDb else 0f
+        val loudness62 = if (latestSettings.dynamicLoudnessEnabled) latestLoudness.boost62HzDb else 0f
+        val appGainOffset = resolveActiveAppGainOffsetDb(state)
+        val headphoneProfile = isHeadphoneHardwareProfile(hwProfile, state.connectedDevice)
+        val effectiveExtraBass = liveExtraBassOverrideDb ?: latestSettings.extraBassDb
+
+        return DspTargetProfile(
+            userBandsDb = state.currentUserBandsDb,
+            hardwareProfile = hwProfile,
+            extraBassDb = effectiveExtraBass,
+            preAmpOffsetDb = state.currentPreAmpOffsetDb,
+            mbcEnabled = latestSettings.mbcEnabled,
+            limiterEnabled = latestSettings.limiterEnabled,
+            smartStereoEnabled = latestSettings.smartStereoEnabled,
+            isHeadphoneProfile = headphoneProfile,
+            appGainOffsetDb = appGainOffset,
+            loudnessBoost31HzDb = loudness31,
+            loudnessBoost62HzDb = loudness62,
+            volumePercent = latestLoudness.volumePercent
+        )
+    }
+
+    private fun applyLiveBandsFastPath(changedIndices: IntArray) {
+        val state = _liveState.value
+        val hwProfile = state.activeHardwareProfile ?: resolveActiveHardwareProfile(state)
+        dspManager.updateLiveBandsFast(
+            target = buildDspTargetProfile(state, hwProfile),
+            changedIndices = changedIndices
+        )
+    }
+
+    private fun recomputeHardwareAndDsp(smooth: Boolean) {
+        val state = _liveState.value
+        val hwProfile = resolveActiveHardwareProfile(state)
 
         if (state.activeHardwareProfile != hwProfile) {
             _liveState.value = _liveState.value.copy(activeHardwareProfile = hwProfile)
         }
 
-        val loudness31 = if (latestSettings.dynamicLoudnessEnabled) latestLoudness.boost31HzDb else 0f
-        val loudness62 = if (latestSettings.dynamicLoudnessEnabled) latestLoudness.boost62HzDb else 0f
-        val appGainOffset = resolveActiveAppGainOffsetDb(state)
-        val headphoneProfile = isHeadphoneHardwareProfile(hwProfile, state.connectedDevice)
-
         dspManager.applyProfile(
-            target = DspTargetProfile(
-                userBandsDb = _liveState.value.currentUserBandsDb,
-                hardwareProfile = hwProfile,
-                extraBassDb = latestSettings.extraBassDb,
-                preAmpOffsetDb = _liveState.value.currentPreAmpOffsetDb,
-                mbcEnabled = latestSettings.mbcEnabled,
-                limiterEnabled = latestSettings.limiterEnabled,
-                smartStereoEnabled = latestSettings.smartStereoEnabled,
-                isHeadphoneProfile = headphoneProfile,
-                appGainOffsetDb = appGainOffset,
-                loudnessBoost31HzDb = loudness31,
-                loudnessBoost62HzDb = loudness62,
-                volumePercent = latestLoudness.volumePercent
-            ),
+            target = buildDspTargetProfile(_liveState.value, hwProfile),
             smoothTransition = smooth
         )
         BassAiTileService.requestTileUpdate(appContext)

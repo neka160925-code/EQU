@@ -9,13 +9,13 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlin.math.hypot
+import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.log10
-import kotlin.math.pow
+import kotlin.math.sqrt
 
 private const val TAG = "AudioVisualizerEngine"
-private const val SPECTRUM_BAR_COUNT = 24
+const val SPECTRUM_BAR_COUNT = 24
 
 enum class LimiterLedZone {
     IDLE,
@@ -24,8 +24,13 @@ enum class LimiterLedZone {
     CLIP_WARNING
 }
 
+/**
+ * Snapshot emitted at Visualizer.getMaxCaptureRate()/2 without allocating Lists or FloatArrays per frame.
+ * [bars] points to a double-buffered FloatArray owned by [AudioVisualizerEngine], and [frameId]
+ * guarantees StateFlow structural updates on every new audio frame.
+ */
 data class SpectrumMeterState(
-    val bars: List<Float> = List(SPECTRUM_BAR_COUNT) { 0f },
+    val bars: FloatArray = EMPTY_BARS,
     val bassEnergy: Float = 0f,
     val peakDbfs: Float = -60f,
     val rmsDbfs: Float = -60f,
@@ -34,12 +39,37 @@ data class SpectrumMeterState(
     val limiterZone: LimiterLedZone = LimiterLedZone.IDLE,
     val isVisualizerActive: Boolean = false,
     val hasAudioPermission: Boolean = false,
-    val attachedSessionId: Int = -1
-)
+    val attachedSessionId: Int = -1,
+    val frameId: Long = 0L
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SpectrumMeterState) return false
+        return frameId == other.frameId &&
+            isVisualizerActive == other.isVisualizerActive &&
+            hasAudioPermission == other.hasAudioPermission &&
+            attachedSessionId == other.attachedSessionId &&
+            limiterZone == other.limiterZone
+    }
+
+    override fun hashCode(): Int {
+        var result = frameId.hashCode()
+        result = 31 * result + isVisualizerActive.hashCode()
+        result = 31 * result + hasAudioPermission.hashCode()
+        result = 31 * result + attachedSessionId
+        result = 31 * result + limiterZone.hashCode()
+        return result
+    }
+
+    companion object {
+        val EMPTY_BARS = FloatArray(SPECTRUM_BAR_COUNT)
+    }
+}
 
 /**
  * Real-time FFT Spectrum Analyzer and Limiter Gain-Reduction LED Meter backed by
- * Android's native [android.media.audiofx.Visualizer] bound to the active audio session.
+ * Android's native [android.media.audiofx.Visualizer] at getMaxCaptureRate()/2 with
+ * zero-allocation in-memory exponential smoothing.
  */
 class AudioVisualizerEngine(private val context: Context) {
     private val lock = Any()
@@ -56,11 +86,23 @@ class AudioVisualizerEngine(private val context: Context) {
     @Volatile
     private var currentDspEffectiveOn: Boolean = true
 
-    private val smoothedBars = FloatArray(SPECTRUM_BAR_COUNT) { 0f }
+    // Double-buffered reusable bar arrays so neither FFT callback nor Compose onDraw allocates FloatArrays
+    private val smoothedBars = FloatArray(SPECTRUM_BAR_COUNT)
+    private val frontBufferA = FloatArray(SPECTRUM_BAR_COUNT)
+    private val frontBufferB = FloatArray(SPECTRUM_BAR_COUNT)
+    private var useBufferA = true
+
+    // Precomputed logarithmic FFT bin ranges (recalculated only if FFT size or sample rate changes)
+    private val binStarts = IntArray(SPECTRUM_BAR_COUNT)
+    private val binEnds = IntArray(SPECTRUM_BAR_COUNT)
+    private var cachedBinFftSize = -1
+    private var cachedBinSampleRateMilliHz = -1
+
     private var smoothedBassEnergy = 0f
     private var smoothedGrDb = 0f
     private var peakHoldGrDb = 0f
     private var peakHoldTicks = 0
+    private var frameCounter = 0L
     private val measurement = Visualizer.MeasurementPeakRms()
 
     private val _state = MutableStateFlow(
@@ -80,7 +122,12 @@ class AudioVisualizerEngine(private val context: Context) {
         limiterEnabled: Boolean,
         dspEffectiveOn: Boolean
     ) {
-        currentMaxBoostDb = appliedBandsDb.maxOrNull()?.coerceAtLeast(0f) ?: 0f
+        var maxBoost = 0f
+        for (i in appliedBandsDb.indices) {
+            val v = appliedBandsDb[i]
+            if (v > maxBoost) maxBoost = v
+        }
+        currentMaxBoostDb = maxBoost
         currentInputGainDb = inputGainDb
         currentLimiterEnabled = limiterEnabled
         currentDspEffectiveOn = dspEffectiveOn
@@ -88,6 +135,7 @@ class AudioVisualizerEngine(private val context: Context) {
 
     fun setUiActive(active: Boolean, currentSessionId: Int) {
         synchronized(lock) {
+            if (uiActive == active && (active && visualizer?.enabled == true)) return
             uiActive = active
             if (active) {
                 attachInternal(currentSessionId, forceReconnect = false)
@@ -98,27 +146,31 @@ class AudioVisualizerEngine(private val context: Context) {
     }
 
     /**
-     * Explicitly pauses Visualizer (`enabled = false`) when the UI enters ON_PAUSE
-     * to immediately stop FFT capture and conserve battery, while avoiding crash if session died.
+     * Pauses Visualizer capture (`enabled = false`) immediately on Lifecycle.Event.ON_STOP
+     * to save CPU and battery while keeping safe anti-crash error handling.
      */
     private fun pauseVisualizerForBattery() {
         try {
             visualizer?.enabled = false
         } catch (t: Throwable) {
-            Log.w(TAG, "Visualizer session died before ON_PAUSE; releasing stale handle", t)
+            Log.w(TAG, "Visualizer session died before ON_STOP; releasing stale handle", t)
             releaseVisualizerOnly()
         }
         smoothedBars.fill(0f)
+        frontBufferA.fill(0f)
+        frontBufferB.fill(0f)
         smoothedBassEnergy = 0f
         smoothedGrDb = 0f
         peakHoldGrDb = 0f
+        frameCounter++
         _state.value = _state.value.copy(
-            bars = List(SPECTRUM_BAR_COUNT) { 0f },
+            bars = SpectrumMeterState.EMPTY_BARS,
             bassEnergy = 0f,
             gainReductionDb = 0f,
             peakHoldGrDb = 0f,
             limiterZone = LimiterLedZone.IDLE,
-            isVisualizerActive = false
+            isVisualizerActive = false,
+            frameId = frameCounter
         )
     }
 
@@ -126,10 +178,12 @@ class AudioVisualizerEngine(private val context: Context) {
         synchronized(lock) {
             attachedSessionId = sessionId
             if (!uiActive) {
+                frameCounter++
                 _state.value = _state.value.copy(
                     hasAudioPermission = hasRecordAudioPermission(),
                     attachedSessionId = sessionId,
-                    isVisualizerActive = false
+                    isVisualizerActive = false,
+                    frameId = frameCounter
                 )
                 return
             }
@@ -140,7 +194,8 @@ class AudioVisualizerEngine(private val context: Context) {
     fun onPermissionChanged(currentSessionId: Int) {
         synchronized(lock) {
             val granted = hasRecordAudioPermission()
-            _state.value = _state.value.copy(hasAudioPermission = granted)
+            frameCounter++
+            _state.value = _state.value.copy(hasAudioPermission = granted, frameId = frameCounter)
             if (granted && uiActive) {
                 attachInternal(currentSessionId, forceReconnect = true)
             } else if (!granted) {
@@ -153,20 +208,24 @@ class AudioVisualizerEngine(private val context: Context) {
         val granted = hasRecordAudioPermission()
         if (!granted) {
             releaseVisualizerOnly()
+            frameCounter++
             _state.value = SpectrumMeterState(
                 hasAudioPermission = false,
                 attachedSessionId = sessionId,
-                isVisualizerActive = false
+                isVisualizerActive = false,
+                frameId = frameCounter
             )
             return
         }
 
         if (sessionId < 0) {
             releaseVisualizerOnly()
+            frameCounter++
             _state.value = SpectrumMeterState(
                 hasAudioPermission = true,
                 attachedSessionId = -1,
-                isVisualizerActive = false
+                isVisualizerActive = false,
+                frameId = frameCounter
             )
             return
         }
@@ -176,10 +235,12 @@ class AudioVisualizerEngine(private val context: Context) {
                 if (visualizer?.enabled == false) {
                     visualizer?.enabled = true
                 }
+                frameCounter++
                 _state.value = _state.value.copy(
                     hasAudioPermission = true,
                     attachedSessionId = sessionId,
-                    isVisualizerActive = true
+                    isVisualizerActive = true,
+                    frameId = frameCounter
                 )
                 return
             } catch (t: Throwable) {
@@ -202,8 +263,9 @@ class AudioVisualizerEngine(private val context: Context) {
                 // Some devices ignore PEAK_RMS mode; FFT fallback handles peaks automatically
             }
 
-            val maxRate = Visualizer.getMaxCaptureRate()
-            val captureRate = maxRate.coerceAtMost(20_000)
+            // Capture at half the hardware max rate (Visualizer.getMaxCaptureRate() / 2)
+            // for smooth, low-CPU visual rendering without starving audio/UI threads.
+            val captureRate = (Visualizer.getMaxCaptureRate() / 2).coerceAtLeast(1_000)
 
             vis.setDataCaptureListener(
                 object : Visualizer.OnDataCaptureListener {
@@ -212,7 +274,7 @@ class AudioVisualizerEngine(private val context: Context) {
                         waveform: ByteArray?,
                         samplingRate: Int
                     ) {
-                        // Peak & FFT handled in onFftDataCapture to minimize allocations
+                        // Waveform disabled; FFT callback computes bars + RMS/Peak
                     }
 
                     override fun onFftDataCapture(
@@ -235,80 +297,97 @@ class AudioVisualizerEngine(private val context: Context) {
 
             vis.enabled = true
             visualizer = vis
+            frameCounter++
             _state.value = _state.value.copy(
                 hasAudioPermission = true,
                 attachedSessionId = sessionId,
-                isVisualizerActive = true
+                isVisualizerActive = true,
+                frameId = frameCounter
             )
-            Log.d(TAG, "Visualizer attached to audioSession=$sessionId (captureSize=$targetCaptureSize)")
+            Log.d(TAG, "Visualizer attached to session=$sessionId (captureSize=$targetCaptureSize, rate=$captureRate mHz)")
         } catch (t: Throwable) {
             Log.w(TAG, "Visualizer unavailable on session $sessionId: ${t.message}")
             releaseVisualizerOnly()
+            frameCounter++
             _state.value = SpectrumMeterState(
                 hasAudioPermission = true,
                 attachedSessionId = sessionId,
-                isVisualizerActive = false
+                isVisualizerActive = false,
+                frameId = frameCounter
             )
         }
     }
 
-    private fun processFftFrame(vis: Visualizer?, fft: ByteArray, samplingRateMilliHz: Int) {
+    private fun ensureLogBinTable(fftSize: Int, samplingRateMilliHz: Int) {
+        if (cachedBinFftSize == fftSize && cachedBinSampleRateMilliHz == samplingRateMilliHz) return
+        cachedBinFftSize = fftSize
+        cachedBinSampleRateMilliHz = samplingRateMilliHz
+
         val sampleRateHz = (samplingRateMilliHz / 1000f).coerceAtLeast(44100f)
+        val nBins = (fftSize / 2).coerceAtLeast(3)
+        val nyquistHz = sampleRateHz / 2f
+        val minFreq = 30.0
+        val maxFreq = 16000.0.coerceAtMost(nyquistHz.toDouble())
+        val logMin = ln(minFreq)
+        val logSpan = ln(maxFreq) - logMin
+
+        for (barIdx in 0 until SPECTRUM_BAR_COUNT) {
+            val f0 = exp(logMin + logSpan * (barIdx.toDouble() / SPECTRUM_BAR_COUNT)).toFloat()
+            val f1 = exp(logMin + logSpan * ((barIdx + 1).toDouble() / SPECTRUM_BAR_COUNT)).toFloat()
+            val start = ((f0 / nyquistHz) * nBins).toInt().coerceIn(1, nBins - 1)
+            val end = ((f1 / nyquistHz) * nBins).toInt().coerceIn(start, nBins - 1)
+            binStarts[barIdx] = start
+            binEnds[barIdx] = end
+        }
+    }
+
+    private fun processFftFrame(vis: Visualizer?, fft: ByteArray, samplingRateMilliHz: Int) {
         val nBins = fft.size / 2
         if (nBins <= 2) return
-        val nyquistHz = sampleRateHz / 2f
-
-        val minFreq = 30f
-        val maxFreq = 16000f.coerceAtMost(nyquistHz)
-        val logMin = ln(minFreq.toDouble())
-        val logMax = ln(maxFreq.toDouble())
+        ensureLogBinTable(fft.size, samplingRateMilliHz)
 
         var peakLinear = 0f
         var bassAccum = 0f
-        var bassBinsCount = 0
 
         for (barIdx in 0 until SPECTRUM_BAR_COUNT) {
-            val f0 = kotlin.math.exp(logMin + (logMax - logMin) * (barIdx.toDouble() / SPECTRUM_BAR_COUNT)).toFloat()
-            val f1 = kotlin.math.exp(logMin + (logMax - logMin) * ((barIdx + 1).toDouble() / SPECTRUM_BAR_COUNT)).toFloat()
-            val binStart = ((f0 / nyquistHz) * nBins).toInt().coerceIn(1, nBins - 1)
-            val binEnd = ((f1 / nyquistHz) * nBins).toInt().coerceIn(binStart, nBins - 1)
+            val binStart = binStarts[barIdx]
+            val binEnd = binEnds[barIdx]
 
-            var maxMag = 0f
+            var maxMagSq = 0f
             for (b in binStart..binEnd) {
-                val re = fft[2 * b].toFloat()
-                val im = if (2 * b + 1 < fft.size) fft[2 * b + 1].toFloat() else 0f
-                val mag = hypot(re.toDouble(), im.toDouble()).toFloat() / 128f
-                if (mag > maxMag) maxMag = mag
+                val idx = b shl 1
+                val re = fft[idx].toFloat()
+                val im = if (idx + 1 < fft.size) fft[idx + 1].toFloat() else 0f
+                val magSq = re * re + im * im
+                if (magSq > maxMagSq) maxMagSq = magSq
             }
+            val maxMag = sqrt(maxMagSq) / 128f
             if (maxMag > peakLinear) peakLinear = maxMag
 
-            // Convert magnitude to perceptually scaled [0..1] bar height (-48 dB floor)
+            // Perceptually scaled [0..1] bar height (-44 dB floor) with in-memory exponential smoothing
             val db = if (maxMag > 0.0005f) 20f * log10(maxMag) else -60f
             val targetNorm = ((db + 44f) / 44f).coerceIn(0f, 1f)
 
-            // Fast attack (0.65), smooth studio decay (0.22)
             val prev = smoothedBars[barIdx]
-            smoothedBars[barIdx] = if (targetNorm > prev) {
-                prev + (targetNorm - prev) * 0.65f
+            val smoothed = if (targetNorm > prev) {
+                prev + (targetNorm - prev) * 0.60f
             } else {
-                prev + (targetNorm - prev) * 0.22f
+                prev + (targetNorm - prev) * 0.24f
             }
+            smoothedBars[barIdx] = smoothed
 
             if (barIdx <= 5) {
-                bassAccum += smoothedBars[barIdx]
-                bassBinsCount++
+                bassAccum += smoothed
             }
         }
 
-        val rawBass = if (bassBinsCount > 0) (bassAccum / bassBinsCount).coerceIn(0f, 1f) else 0f
-        smoothedBassEnergy = smoothedBassEnergy * 0.55f + rawBass * 0.45f
+        val rawBass = (bassAccum / 6f).coerceIn(0f, 1f)
+        smoothedBassEnergy = smoothedBassEnergy * 0.60f + rawBass * 0.40f
 
-        // Read hardware Peak/RMS if available, else derive from FFT peak
         var peakDbfs = if (peakLinear > 0.0005f) (20f * log10(peakLinear)).coerceIn(-60f, 0f) else -60f
         var rmsDbfs = (peakDbfs - 4.5f).coerceIn(-60f, 0f)
         try {
             if (vis != null && vis.getMeasurementPeakRms(measurement) == Visualizer.SUCCESS) {
-                // mPeak and mRms are in mB (e.g., -1200 mB = -12.0 dBFS, -9600 mB = silence)
                 if (measurement.mPeak > -9600) {
                     peakDbfs = (measurement.mPeak / 100f).coerceIn(-60f, 0f)
                 }
@@ -320,17 +399,15 @@ class AudioVisualizerEngine(private val context: Context) {
             // Keep FFT-derived peak estimate
         }
 
-        // Compute Limiter Gain Reduction (Master Limiter threshold = -1.0 dBFS, ratio = 10:1)
         val netDriveDb = if (currentDspEffectiveOn) {
             (currentMaxBoostDb + currentInputGainDb).coerceAtLeast(0f)
         } else {
             0f
         }
         val estimatedPreLimiterPeakDbfs = peakDbfs + netDriveDb
-        val limiterThresholdDbfs = -1.0f
-        val overshootDb = (estimatedPreLimiterPeakDbfs - limiterThresholdDbfs).coerceAtLeast(0f)
+        val overshootDb = (estimatedPreLimiterPeakDbfs + 1.0f).coerceAtLeast(0f)
         val instantGrDb = if (currentLimiterEnabled && currentDspEffectiveOn && overshootDb > 0f) {
-            (overshootDb * (1f - 1f / 10f)).coerceIn(0f, 12f)
+            (overshootDb * 0.9f).coerceIn(0f, 12f)
         } else if (!currentLimiterEnabled && estimatedPreLimiterPeakDbfs > 0f) {
             estimatedPreLimiterPeakDbfs.coerceIn(0f, 12f)
         } else {
@@ -338,18 +415,20 @@ class AudioVisualizerEngine(private val context: Context) {
         }
 
         smoothedGrDb = if (instantGrDb > smoothedGrDb) {
-            smoothedGrDb + (instantGrDb - smoothedGrDb) * 0.72f
+            smoothedGrDb + (instantGrDb - smoothedGrDb) * 0.70f
         } else {
-            (smoothedGrDb * 0.80f).let { if (it < 0.05f) 0f else it }
+            val decayed = smoothedGrDb * 0.80f
+            if (decayed < 0.05f) 0f else decayed
         }
 
         if (smoothedGrDb >= peakHoldGrDb) {
             peakHoldGrDb = smoothedGrDb
-            peakHoldTicks = 18 // Hold peak LED ~0.9 seconds
+            peakHoldTicks = 12
         } else if (peakHoldTicks > 0) {
             peakHoldTicks--
         } else {
-            peakHoldGrDb = (peakHoldGrDb * 0.88f).let { if (it < 0.05f) 0f else it }
+            val decayed = peakHoldGrDb * 0.88f
+            peakHoldGrDb = if (decayed < 0.05f) 0f else decayed
         }
 
         val zone = when {
@@ -360,8 +439,14 @@ class AudioVisualizerEngine(private val context: Context) {
             else -> LimiterLedZone.SAFE
         }
 
+        // Flip between pre-allocated double buffers (zero heap array allocation)
+        val targetFront = if (useBufferA) frontBufferA else frontBufferB
+        useBufferA = !useBufferA
+        System.arraycopy(smoothedBars, 0, targetFront, 0, SPECTRUM_BAR_COUNT)
+        frameCounter++
+
         _state.value = SpectrumMeterState(
-            bars = smoothedBars.toList(),
+            bars = targetFront,
             bassEnergy = smoothedBassEnergy,
             peakDbfs = peakDbfs,
             rmsDbfs = rmsDbfs,
@@ -370,7 +455,8 @@ class AudioVisualizerEngine(private val context: Context) {
             limiterZone = zone,
             isVisualizerActive = true,
             hasAudioPermission = true,
-            attachedSessionId = attachedSessionId
+            attachedSessionId = attachedSessionId,
+            frameId = frameCounter
         )
     }
 
@@ -390,6 +476,8 @@ class AudioVisualizerEngine(private val context: Context) {
             }
         }
         smoothedBars.fill(0f)
+        frontBufferA.fill(0f)
+        frontBufferB.fill(0f)
         smoothedBassEnergy = 0f
         smoothedGrDb = 0f
         peakHoldGrDb = 0f

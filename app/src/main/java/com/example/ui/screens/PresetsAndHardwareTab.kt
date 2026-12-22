@@ -87,7 +87,7 @@ fun PresetsAndHardwareTab(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // Section 1: Bluetooth Hardware Profiles + AutoEQ Importer
-        item {
+        item(key = "hw_section_header", contentType = "section_header") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -121,7 +121,7 @@ fun PresetsAndHardwareTab(
         }
 
         // Auto-Detect Option
-        item {
+        item(key = "hw_auto_detect", contentType = "hardware_auto_card") {
             val isAuto = uiState.settings.selectedHardwareProfileId == HardwareProfileIds.AUTO
             Surface(
                 color = if (isAuto) {
@@ -173,7 +173,11 @@ fun PresetsAndHardwareTab(
             }
         }
 
-        items(uiState.hardwareProfiles, key = { it.id }) { hw ->
+        items(
+            items = uiState.hardwareProfiles,
+            key = { it.id },
+            contentType = { "hardware_profile_card" }
+        ) { hw ->
             val isSelected = uiState.settings.selectedHardwareProfileId == hw.id
             val isActiveNow = uiState.liveState.activeHardwareProfile?.id == hw.id
             HardwareProfileCard(
@@ -191,7 +195,7 @@ fun PresetsAndHardwareTab(
         }
 
         // Section 2: Saved User Presets + Paste AutoEQ / BASSAI_V1 from Clipboard
-        item {
+        item(key = "presets_section_header", contentType = "section_header") {
             Spacer(modifier = Modifier.height(6.dp))
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
@@ -243,7 +247,11 @@ fun PresetsAndHardwareTab(
             }
         }
 
-        items(uiState.presets, key = { it.id }) { preset ->
+        items(
+            items = uiState.presets,
+            key = { it.id },
+            contentType = { "saved_preset_card" }
+        ) { preset ->
             PresetItemCard(
                 preset = preset,
                 isActive = uiState.settings.manualPresetId == preset.id,
@@ -255,7 +263,7 @@ fun PresetsAndHardwareTab(
         }
 
         // Section 3: JSON Local Backup / Restore
-        item {
+        item(key = "presets_json_backup", contentType = "backup_card") {
             Spacer(modifier = Modifier.height(6.dp))
             Surface(
                 color = MaterialTheme.colorScheme.surface,
@@ -309,7 +317,7 @@ fun PresetsAndHardwareTab(
             }
         }
 
-        item { Spacer(modifier = Modifier.height(16.dp)) }
+        item(key = "presets_bottom_spacer", contentType = "spacer") { Spacer(modifier = Modifier.height(16.dp)) }
     }
 
     editingHardware?.let { hw ->

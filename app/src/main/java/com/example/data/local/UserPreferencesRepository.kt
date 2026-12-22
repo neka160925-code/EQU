@@ -31,11 +31,13 @@ data class UserSettings(
     val youtubeGainOffsetDb: Float = 0.0f,
     val onboardingCompleted: Boolean = false,
     val tileActionMode: String = TILE_MODE_TOGGLE_DSP,
-    val monitoredPackages: Set<String> = DEFAULT_MONITORED_PACKAGES
+    val monitoredPackages: Set<String> = DEFAULT_MONITORED_PACKAGES,
+    val githubUpdateRepo: String = DEFAULT_GITHUB_REPO
 ) {
     companion object {
         const val TILE_MODE_TOGGLE_DSP = "TOGGLE_DSP"
         const val TILE_MODE_CYCLE_PRESET = "CYCLE_PRESET"
+        const val DEFAULT_GITHUB_REPO = "neka160925-code/EQU"
         val DEFAULT_MONITORED_PACKAGES = setOf(
             "com.spotify.music",
             "com.google.android.youtube"
@@ -60,6 +62,7 @@ class UserPreferencesRepository(private val context: Context) {
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
         val TILE_ACTION_MODE = stringPreferencesKey("tile_action_mode")
         val MONITORED_PACKAGES = stringSetPreferencesKey("monitored_packages")
+        val GITHUB_UPDATE_REPO = stringPreferencesKey("github_update_repo")
     }
 
     val settingsFlow: Flow<UserSettings> = context.bassAiDataStore.data.map { prefs ->
@@ -79,7 +82,8 @@ class UserPreferencesRepository(private val context: Context) {
             youtubeGainOffsetDb = prefs[Keys.YOUTUBE_GAIN_OFFSET_DB] ?: 0.0f,
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
             tileActionMode = prefs[Keys.TILE_ACTION_MODE] ?: UserSettings.TILE_MODE_TOGGLE_DSP,
-            monitoredPackages = prefs[Keys.MONITORED_PACKAGES] ?: UserSettings.DEFAULT_MONITORED_PACKAGES
+            monitoredPackages = prefs[Keys.MONITORED_PACKAGES] ?: UserSettings.DEFAULT_MONITORED_PACKAGES,
+            githubUpdateRepo = prefs[Keys.GITHUB_UPDATE_REPO] ?: UserSettings.DEFAULT_GITHUB_REPO
         )
     }
 
@@ -154,5 +158,10 @@ class UserPreferencesRepository(private val context: Context) {
             val updated = current - packageName
             prefs[Keys.MONITORED_PACKAGES] = updated.ifEmpty { UserSettings.DEFAULT_MONITORED_PACKAGES }
         }
+    }
+
+    suspend fun setGithubUpdateRepo(repo: String) {
+        val clean = repo.trim().ifBlank { UserSettings.DEFAULT_GITHUB_REPO }
+        context.bassAiDataStore.edit { it[Keys.GITHUB_UPDATE_REPO] = clean }
     }
 }

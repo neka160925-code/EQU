@@ -9,6 +9,7 @@ import android.provider.OpenableColumns
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.data.local.ArtistProfileEntity
 import com.example.data.local.EqPresetEntity
 import com.example.data.local.HardwareProfileEntity
@@ -22,7 +23,13 @@ import com.example.dsp.PresetShareCodec
 import com.example.dsp.SpectrumMeterState
 import com.example.service.BassAiEngineHub
 import com.example.service.LiveEngineState
+import com.example.updater.AppUpdateState
+import com.example.updater.AppUpdater
+import com.example.updater.InstallLaunchOutcome
+import com.example.updater.ReleaseInfo
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -33,6 +40,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val TAG = "MainViewModel"
+private const val SLIDER_PERSIST_DEBOUNCE_MS = 350L
 
 data class BassAiUiState(
     val liveState: LiveEngineState = LiveEngineState(),
@@ -54,6 +62,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
+
+    private val _updateState = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
+    val updateState: StateFlow<AppUpdateState> = _updateState.asStateFlow()
+
+    private var extraBassPersistJob: Job? = null
+    private var spotifyGainPersistJob: Job? = null
+    private var youtubeGainPersistJob: Job? = null
 
     val spectrumState: StateFlow<SpectrumMeterState> = BassAiEngineHub.spectrumState
 
@@ -147,19 +162,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setSpotifyGainOffsetDb(db: Float) {
-        viewModelScope.launch {
-            preferences.setSpotifyGainOffsetDb(db)
+        val clamped = db.coerceIn(-6f, 6f)
+        BassAiEngineHub.updatePerAppGainLive(isSpotify = true, db = clamped)
+        spotifyGainPersistJob?.cancel()
+        spotifyGainPersistJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(SLIDER_PERSIST_DEBOUNCE_MS)
+            preferences.setSpotifyGainOffsetDb(clamped)
+        }
+    }
+
+    fun commitSpotifyGainOffsetDb(db: Float) {
+        val clamped = db.coerceIn(-6f, 6f)
+        spotifyGainPersistJob?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            preferences.setSpotifyGainOffsetDb(clamped)
         }
     }
 
     fun setYoutubeGainOffsetDb(db: Float) {
-        viewModelScope.launch {
-            preferences.setYoutubeGainOffsetDb(db)
+        val clamped = db.coerceIn(-6f, 6f)
+        BassAiEngineHub.updatePerAppGainLive(isSpotify = false, db = clamped)
+        youtubeGainPersistJob?.cancel()
+        youtubeGainPersistJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(SLIDER_PERSIST_DEBOUNCE_MS)
+            preferences.setYoutubeGainOffsetDb(clamped)
+        }
+    }
+
+    fun commitYoutubeGainOffsetDb(db: Float) {
+        val clamped = db.coerceIn(-6f, 6f)
+        youtubeGainPersistJob?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            preferences.setYoutubeGainOffsetDb(clamped)
         }
     }
 
     fun resetPerAppGainOffsets() {
-        viewModelScope.launch {
+        spotifyGainPersistJob?.cancel()
+        youtubeGainPersistJob?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
             preferences.setSpotifyGainOffsetDb(0f)
             preferences.setYoutubeGainOffsetDb(0f)
             _snackbarMessage.value = "Ganancia de Spotify y YouTube restablecida a 0.0 dB"
@@ -175,13 +216,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun completeOnboarding() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             preferences.setOnboardingCompleted(true)
         }
     }
 
     fun setTileActionMode(mode: String) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             preferences.setTileActionMode(mode)
             _snackbarMessage.value = if (mode == UserSettings.TILE_MODE_CYCLE_PRESET) {
                 "Mosaico rápido configurado para cambiar de perfil con un toque"
@@ -192,8 +233,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setExtraBassDb(db: Float) {
-        viewModelScope.launch {
-            preferences.setExtraBassDb(db)
+        val clamped = db.coerceIn(0f, 8f)
+        BassAiEngineHub.updateExtraBassLive(clamped)
+        extraBassPersistJob?.cancel()
+        extraBassPersistJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(SLIDER_PERSIST_DEBOUNCE_MS)
+            preferences.setExtraBassDb(clamped)
+        }
+    }
+
+    fun commitExtraBassDb(db: Float) {
+        val clamped = db.coerceIn(0f, 8f)
+        extraBassPersistJob?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            preferences.setExtraBassDb(clamped)
         }
     }
 
@@ -211,6 +264,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updatePunchKnob(gainDb: Float) {
         BassAiEngineHub.updatePunchKnob(gainDb)
+    }
+
+    fun commitInteractiveDspChanges() {
+        BassAiEngineHub.commitInteractiveDspChanges()
     }
 
     fun setMomentaryBypass(bypassed: Boolean) {
@@ -288,24 +345,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun importAutoEqFromUri(context: Context, uri: Uri) {
         viewModelScope.launch {
             try {
-                val displayName = withContext(Dispatchers.IO) {
-                    queryDisplayName(context, uri)
-                }
-                val rawText = withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
+                val (parsed, entity) = withContext(Dispatchers.IO) {
+                    val displayName = queryDisplayName(context, uri)
+                    val rawText = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
                         it.readText()
                     } ?: throw IllegalStateException("No se pudo leer el archivo .txt seleccionado")
+                    val parsedCurve = AutoEqParser.parse(rawText, displayName)
+                    val hwEntity = AutoEqParser.toHardwareProfileEntity(parsedCurve)
+                    repository.updateHardwareProfile(hwEntity)
+                    preferences.setHardwareProfileId(hwEntity.id)
+                    parsedCurve to hwEntity
                 }
-                val parsed = AutoEqParser.parse(rawText, displayName)
-                val entity = AutoEqParser.toHardwareProfileEntity(parsed)
-                repository.updateHardwareProfile(entity)
-                preferences.setHardwareProfileId(entity.id)
                 _snackbarMessage.value = String.format(
                     java.util.Locale.US,
                     "AutoEQ '%s' importado (%d pts · Pre-amp %.1f dB)",
                     parsed.profileName,
                     parsed.parsedPointCount,
-                    parsed.preAmpDb
+                    entity.basePreAmpDb
                 )
             } catch (e: Exception) {
                 Log.e(TAG, "AutoEQ import failed", e)
@@ -331,32 +387,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                // 1. Check compact BASSAI_V1 share string first
-                val compactPreset = PresetShareCodec.tryDecode(clipText)
-                if (compactPreset != null) {
-                    val newId = repository.savePreset(compactPreset)
-                    BassAiEngineHub.applyManualPreset(newId)
-                    _snackbarMessage.value = String.format(
-                        java.util.Locale.US,
-                        "Preset '%s' importado (Pre-amp %.1f dB) y guardado en Room",
-                        compactPreset.name,
-                        compactPreset.preAmpOffsetDb
-                    )
-                    return@launch
-                }
+                // Parse & persist strictly on Dispatchers.IO
+                val resultMsg = withContext(Dispatchers.IO) {
+                    val compactPreset = PresetShareCodec.tryDecode(clipText)
+                    if (compactPreset != null) {
+                        val newId = repository.savePreset(compactPreset)
+                        BassAiEngineHub.applyManualPreset(newId)
+                        return@withContext String.format(
+                            java.util.Locale.US,
+                            "Preset '%s' importado (Pre-amp %.1f dB) y guardado en Room",
+                            compactPreset.name,
+                            compactPreset.preAmpOffsetDb
+                        )
+                    }
 
-                // 2. Parse standard AutoEQ text (Preamp: + Filter N: ON PK Fc ... Gain ... Q ... or GraphicEQ:)
-                val parsed = AutoEqParser.parse(clipText, fileNameHint = null)
-                val entity = AutoEqParser.toEqPresetEntity(parsed)
-                val newId = repository.savePreset(entity)
-                BassAiEngineHub.applyManualPreset(newId)
-                _snackbarMessage.value = String.format(
-                    java.util.Locale.US,
-                    "Preset '%s' creado desde portapapeles (%d filtros · Pre-amp %.1f dB)",
-                    entity.name,
-                    parsed.parsedPointCount,
-                    parsed.preAmpDb
-                )
+                    val parsed = AutoEqParser.parse(clipText, fileNameHint = null)
+                    val entity = AutoEqParser.toEqPresetEntity(parsed)
+                    val newId = repository.savePreset(entity)
+                    BassAiEngineHub.applyManualPreset(newId)
+                    String.format(
+                        java.util.Locale.US,
+                        "Preset '%s' creado desde portapapeles (%d filtros · Pre-amp %.1f dB)",
+                        entity.name,
+                        parsed.parsedPointCount,
+                        parsed.preAmpDb
+                    )
+                }
+                _snackbarMessage.value = resultMsg
             } catch (e: Exception) {
                 Log.w(TAG, "Clipboard preset import failed", e)
                 _snackbarMessage.value = e.localizedMessage
@@ -517,6 +574,107 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 Log.e(TAG, "Backup import failed", e)
                 _snackbarMessage.value = "Error al importar JSON: ${e.localizedMessage}"
+            }
+        }
+    }
+
+    fun saveGithubUpdateRepo(repoInput: String) {
+        val normalized = AppUpdater.normalizeRepositorySlug(repoInput)
+        if (normalized.isEmpty()) {
+            _snackbarMessage.value = "Usa el formato usuario/repositorio (ej. neka160925-code/EQU)"
+            return
+        }
+        viewModelScope.launch {
+            preferences.setGithubUpdateRepo(normalized)
+            _updateState.value = AppUpdateState.Idle
+            _snackbarMessage.value = "Repositorio de actualizaciones guardado: $normalized"
+        }
+    }
+
+    fun checkForAppUpdate(repoOverride: String? = null) {
+        val repo = repoOverride?.takeIf { it.isNotBlank() } ?: uiState.value.settings.githubUpdateRepo
+        viewModelScope.launch {
+            _updateState.value = AppUpdateState.Checking
+            val result = AppUpdater.fetchLatestRelease(repo)
+            result.fold(
+                onSuccess = { release ->
+                    val current = BuildConfig.VERSION_NAME
+                    if (AppUpdater.isRemoteVersionNewer(release.tagName, current)) {
+                        _updateState.value = AppUpdateState.UpdateAvailable(
+                            release = release,
+                            currentVersion = current
+                        )
+                    } else {
+                        _updateState.value = AppUpdateState.UpToDate(
+                            currentVersion = current,
+                            latestVersion = release.tagName
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    _updateState.value = AppUpdateState.Error(
+                        error.localizedMessage ?: "No se pudo comprobar actualizaciones"
+                    )
+                }
+            )
+        }
+    }
+
+    fun downloadAndInstallUpdate(context: Context, release: ReleaseInfo) {
+        viewModelScope.launch {
+            _updateState.value = AppUpdateState.Downloading(
+                release = release,
+                progress = 0f,
+                downloadedBytes = 0L,
+                totalBytes = release.apkSizeBytes
+            )
+            val result = AppUpdater.downloadApkToCache(context, release) { progress, downloaded, total ->
+                _updateState.value = AppUpdateState.Downloading(
+                    release = release,
+                    progress = progress,
+                    downloadedBytes = downloaded,
+                    totalBytes = total
+                )
+            }
+            result.fold(
+                onSuccess = { apkFile ->
+                    launchDownloadedApk(context, release, apkFile)
+                },
+                onFailure = { error ->
+                    _updateState.value = AppUpdateState.Error(
+                        error.localizedMessage ?: "Error al descargar el APK"
+                    )
+                }
+            )
+        }
+    }
+
+    fun installDownloadedUpdate(context: Context) {
+        val current = _updateState.value as? AppUpdateState.ReadyToInstall ?: return
+        launchDownloadedApk(context, current.release, current.apkFile)
+    }
+
+    private fun launchDownloadedApk(context: Context, release: ReleaseInfo, apkFile: java.io.File) {
+        when (AppUpdater.launchApkInstaller(context, apkFile)) {
+            InstallLaunchOutcome.LAUNCHED_INSTALLER -> {
+                _updateState.value = AppUpdateState.ReadyToInstall(
+                    release = release,
+                    apkFile = apkFile,
+                    waitingForInstallPermission = false
+                )
+            }
+            InstallLaunchOutcome.OPENED_UNKNOWN_SOURCES_SETTINGS -> {
+                _updateState.value = AppUpdateState.ReadyToInstall(
+                    release = release,
+                    apkFile = apkFile,
+                    waitingForInstallPermission = true
+                )
+                _snackbarMessage.value = "Activa 'Permitir de esta fuente' y vuelve para tocar Instalar APK"
+            }
+            InstallLaunchOutcome.FAILED -> {
+                _updateState.value = AppUpdateState.Error(
+                    "No se pudo abrir el instalador de Android para el APK descargado."
+                )
             }
         }
     }

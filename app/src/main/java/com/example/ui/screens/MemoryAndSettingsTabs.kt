@@ -31,13 +31,16 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -48,8 +51,11 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -59,6 +65,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.local.ArtistProfileEntity
 import com.example.data.local.SongClassificationEntity
@@ -66,6 +73,8 @@ import com.example.data.local.UserSettings
 import com.example.data.model.DecisionSource
 import com.example.data.model.EqCategory
 import com.example.ui.BassAiUiState
+import com.example.updater.AppUpdateState
+import com.example.updater.ReleaseInfo
 import java.util.Locale
 
 @Composable
@@ -84,7 +93,7 @@ fun MemoryTabContent(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // Summary Stats Strip
-        item {
+        item(key = "memory_stats", contentType = "memory_stats") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -105,7 +114,7 @@ fun MemoryTabContent(
         }
 
         // Segment Filter
-        item {
+        item(key = "memory_segment_filter", contentType = "segment_filter") {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 FilterChip(
                     selected = !showArtists,
@@ -130,14 +139,18 @@ fun MemoryTabContent(
 
         if (!showArtists) {
             if (uiState.songs.isEmpty()) {
-                item {
+                item(key = "memory_empty_songs", contentType = "empty_state") {
                     EmptyMemoryCard(
                         title = "Caché de canciones vacía",
                         body = "Cada pista que analices en la pestaña Estudio o compartas desde Spotify/YouTube se guardará aquí en Room para aplicarse al instante sin internet."
                     )
                 }
             } else {
-                items(uiState.songs, key = { it.songKey }) { song ->
+                items(
+                    items = uiState.songs,
+                    key = { it.songKey },
+                    contentType = { "song_memory_card" }
+                ) { song ->
                     SongMemoryCard(
                         song = song,
                         onReplay = { onReplaySong(song) },
@@ -147,14 +160,18 @@ fun MemoryTabContent(
             }
         } else {
             if (uiState.artists.isEmpty()) {
-                item {
+                item(key = "memory_empty_artists", contentType = "empty_state") {
                     EmptyMemoryCard(
                         title = "Sin artistas registrados",
                         body = "Cuando la IA clasifique canciones de un artista, BassAI EQ recordará su género dominante para futuras pistas offline."
                     )
                 }
             } else {
-                items(uiState.artists, key = { it.artistKey }) { artist ->
+                items(
+                    items = uiState.artists,
+                    key = { it.artistKey },
+                    contentType = { "artist_memory_card" }
+                ) { artist ->
                     ArtistMemoryCard(
                         artist = artist,
                         onDelete = { onDeleteArtist(artist.artistKey) }
@@ -163,7 +180,7 @@ fun MemoryTabContent(
             }
         }
 
-        item { Spacer(modifier = Modifier.height(16.dp)) }
+        item(key = "memory_bottom_spacer", contentType = "spacer") { Spacer(modifier = Modifier.height(16.dp)) }
     }
 }
 
@@ -358,6 +375,7 @@ private fun EmptyMemoryCard(title: String, body: String) {
 @Composable
 fun SettingsTabContent(
     uiState: BassAiUiState,
+    updateState: AppUpdateState,
     hasAudioVisualizerPermission: Boolean,
     onToggleStrictOffline: (Boolean) -> Unit,
     onToggleGlobalFallback: (Boolean) -> Unit,
@@ -366,7 +384,9 @@ fun SettingsTabContent(
     onToggleDynamicLoudness: (Boolean) -> Unit,
     onToggleSmartStereo: (Boolean) -> Unit,
     onSpotifyGainOffsetChanged: (Float) -> Unit,
+    onSpotifyGainOffsetFinished: (Float) -> Unit,
     onYoutubeGainOffsetChanged: (Float) -> Unit,
+    onYoutubeGainOffsetFinished: (Float) -> Unit,
     onResetPerAppGainOffsets: () -> Unit,
     onTileModeChanged: (String) -> Unit,
     onAddPackage: (String) -> Unit,
@@ -378,9 +398,30 @@ fun SettingsTabContent(
     onImportAutoEq: () -> Unit,
     onExportJson: () -> Unit,
     onImportJson: () -> Unit,
+    onSaveGithubRepo: (String) -> Unit,
+    onCheckUpdates: (String) -> Unit,
+    onDownloadUpdate: (ReleaseInfo) -> Unit,
+    onInstallUpdate: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var newPackageInput by rememberSaveable { mutableStateOf("") }
+    var githubRepoInput by rememberSaveable { mutableStateOf(uiState.settings.githubUpdateRepo) }
+
+    var localSpotifyGain by remember { mutableFloatStateOf(uiState.settings.spotifyGainOffsetDb) }
+    var draggingSpotifyGain by remember { mutableStateOf(false) }
+    LaunchedEffect(uiState.settings.spotifyGainOffsetDb) {
+        if (!draggingSpotifyGain) localSpotifyGain = uiState.settings.spotifyGainOffsetDb
+    }
+
+    var localYoutubeGain by remember { mutableFloatStateOf(uiState.settings.youtubeGainOffsetDb) }
+    var draggingYoutubeGain by remember { mutableStateOf(false) }
+    LaunchedEffect(uiState.settings.youtubeGainOffsetDb) {
+        if (!draggingYoutubeGain) localYoutubeGain = uiState.settings.youtubeGainOffsetDb
+    }
+
+    LaunchedEffect(uiState.settings.githubUpdateRepo) {
+        githubRepoInput = uiState.settings.githubUpdateRepo
+    }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -388,7 +429,7 @@ fun SettingsTabContent(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // DSP Engine Options
-        item {
+        item(key = "settings_dsp_engine", contentType = "settings_card") {
             SettingsCardContainer(title = "Motor DSP y Sesión de Audio") {
                 SettingToggleRow(
                     title = stringResource(R.string.strict_offline_title),
@@ -445,7 +486,7 @@ fun SettingsTabContent(
         }
 
         // Per-App Volume Gain Compensation (Spotify vs YouTube)
-        item {
+        item(key = "settings_per_app_gain", contentType = "settings_card") {
             SettingsCardContainer(title = "Compensación de Volumen por App") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -485,15 +526,23 @@ fun SettingsTabContent(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = String.format(Locale.US, "%+.1f dB", uiState.settings.spotifyGainOffsetDb),
+                            text = String.format(Locale.US, "%+.1f dB", localSpotifyGain),
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.primary
                         )
                     }
                     Slider(
-                        value = uiState.settings.spotifyGainOffsetDb,
-                        onValueChange = onSpotifyGainOffsetChanged,
+                        value = localSpotifyGain,
+                        onValueChange = { v ->
+                            draggingSpotifyGain = true
+                            localSpotifyGain = v
+                            onSpotifyGainOffsetChanged(v)
+                        },
+                        onValueChangeFinished = {
+                            draggingSpotifyGain = false
+                            onSpotifyGainOffsetFinished(localSpotifyGain)
+                        },
                         valueRange = -6f..6f,
                         steps = 23,
                         colors = SliderDefaults.colors(
@@ -519,15 +568,23 @@ fun SettingsTabContent(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = String.format(Locale.US, "%+.1f dB", uiState.settings.youtubeGainOffsetDb),
+                            text = String.format(Locale.US, "%+.1f dB", localYoutubeGain),
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.secondary
                         )
                     }
                     Slider(
-                        value = uiState.settings.youtubeGainOffsetDb,
-                        onValueChange = onYoutubeGainOffsetChanged,
+                        value = localYoutubeGain,
+                        onValueChange = { v ->
+                            draggingYoutubeGain = true
+                            localYoutubeGain = v
+                            onYoutubeGainOffsetChanged(v)
+                        },
+                        onValueChangeFinished = {
+                            draggingYoutubeGain = false
+                            onYoutubeGainOffsetFinished(localYoutubeGain)
+                        },
                         valueRange = -6f..6f,
                         steps = 23,
                         colors = SliderDefaults.colors(
@@ -543,7 +600,7 @@ fun SettingsTabContent(
         }
 
         // Quick Settings Tile Configuration
-        item {
+        item(key = "settings_quick_tile", contentType = "settings_card") {
             SettingsCardContainer(title = "Mosaico en Ajustes Rápidos (Quick Settings)") {
                 Text(
                     text = "Añade el mosaico 'BassAI EQ' en tu barra de estado de Android y elige su acción con un toque:",
@@ -575,7 +632,7 @@ fun SettingsTabContent(
         }
 
         // Monitored Audio Apps Filter
-        item {
+        item(key = "settings_monitored_apps", contentType = "settings_card") {
             SettingsCardContainer(title = "Apps Filtradas por Sesión de Audio") {
                 Text(
                     text = "BassAI EQ vincula DynamicsProcessing a la sesión dedicada de estas aplicaciones.",
@@ -645,7 +702,7 @@ fun SettingsTabContent(
         }
 
         // Background Monitor Service & Runtime Permissions
-        item {
+        item(key = "settings_monitor_permissions", contentType = "settings_card") {
             SettingsCardContainer(title = "Monitor Automático (MediaSession) y Permisos") {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -739,7 +796,7 @@ fun SettingsTabContent(
         }
 
         // AutoEQ (.txt) Parametric / GraphicEQ Importer in Settings
-        item {
+        item(key = "settings_autoeq_import", contentType = "settings_card") {
             SettingsCardContainer(title = "Importador de Curvas AutoEQ (.txt)") {
                 Text(
                     text = "Carga mediciones paramétricas (PK/LSC/HSC con Q) o GraphicEQ de AutoEQ (como Soundcore Liberty 4 NC) y guárdalas como perfil base de hardware.",
@@ -761,7 +818,7 @@ fun SettingsTabContent(
         }
 
         // Backup Quick Section
-        item {
+        item(key = "settings_backup_json", contentType = "settings_card") {
             SettingsCardContainer(title = "Copia de Seguridad (JSON Local)") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -791,7 +848,198 @@ fun SettingsTabContent(
             }
         }
 
-        item { Spacer(modifier = Modifier.height(16.dp)) }
+        // Direct Self-Updater from GitHub Releases
+        item(key = "settings_github_updater", contentType = "settings_card") {
+            SettingsCardContainer(title = "Actualizaciones Directas (GitHub Releases)") {
+                Text(
+                    text = "Versión instalada: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) · ${BuildConfig.APPLICATION_ID}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = githubRepoInput,
+                        onValueChange = { githubRepoInput = it },
+                        label = { Text("Repositorio GitHub (usuario/repo)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("github_repo_input")
+                    )
+                    FilledTonalButton(
+                        onClick = { onSaveGithubRepo(githubRepoInput) },
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("save_github_repo_button")
+                    ) {
+                        Text("Guardar")
+                    }
+                }
+
+                when (updateState) {
+                    AppUpdateState.Idle -> {
+                        Text(
+                            text = "Comprueba si hay un nuevo app-debug.apk publicado en GitHub Releases e instálalo directamente.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    AppUpdateState.Checking -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Text(
+                                text = "Consultando última release en GitHub...",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+
+                    is AppUpdateState.UpToDate -> {
+                        Text(
+                            text = "Ya tienes la última versión (v${updateState.currentVersion} · última release: ${updateState.latestVersion}).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    is AppUpdateState.UpdateAvailable -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Nueva versión disponible: ${updateState.release.releaseName} (${updateState.release.tagName})",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            if (updateState.release.releaseNotes.isNotBlank()) {
+                                Text(
+                                    text = updateState.release.releaseNotes,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 4,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Button(
+                                onClick = { onDownloadUpdate(updateState.release) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("download_update_button")
+                            ) {
+                                Icon(Icons.Rounded.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Descargar e instalar ${updateState.release.apkName}")
+                            }
+                        }
+                    }
+
+                    is AppUpdateState.Downloading -> {
+                        val downloadedMb = updateState.downloadedBytes / (1024f * 1024f)
+                        val totalMb = updateState.totalBytes / (1024f * 1024f)
+                        val percent = (updateState.progress * 100f).toInt().coerceIn(0, 100)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = if (updateState.totalBytes > 0L) {
+                                    String.format(
+                                        Locale.US,
+                                        "Descargando %s... %d%% (%.1f / %.1f MB)",
+                                        updateState.release.apkName,
+                                        percent,
+                                        downloadedMb,
+                                        totalMb
+                                    )
+                                } else {
+                                    String.format(
+                                        Locale.US,
+                                        "Descargando %s... %.1f MB",
+                                        updateState.release.apkName,
+                                        downloadedMb
+                                    )
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                            if (updateState.totalBytes > 0L) {
+                                LinearProgressIndicator(
+                                    progress = { updateState.progress },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("update_download_progress")
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("update_download_progress")
+                                )
+                            }
+                        }
+                    }
+
+                    is AppUpdateState.ReadyToInstall -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = if (updateState.waitingForInstallPermission) {
+                                    "Permiso requerido: activa 'Permitir desde esta fuente' y toca el botón para instalar ${updateState.release.tagName}."
+                                } else {
+                                    "APK ${updateState.release.tagName} descargado y listo para instalar."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Button(
+                                onClick = onInstallUpdate,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("install_update_button")
+                            ) {
+                                Icon(Icons.Rounded.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Instalar APK ahora")
+                            }
+                        }
+                    }
+
+                    is AppUpdateState.Error -> {
+                        Text(
+                            text = updateState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+
+                if (updateState !is AppUpdateState.Downloading) {
+                    OutlinedButton(
+                        onClick = { onCheckUpdates(githubRepoInput) },
+                        enabled = updateState !is AppUpdateState.Checking,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("check_updates_button")
+                    ) {
+                        Icon(Icons.Rounded.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Buscar actualización en GitHub")
+                    }
+                }
+            }
+        }
+
+        item(key = "settings_bottom_spacer", contentType = "spacer") { Spacer(modifier = Modifier.height(16.dp)) }
     }
 }
 

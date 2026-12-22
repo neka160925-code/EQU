@@ -9,7 +9,9 @@ import com.example.data.model.DecisionSource
 import com.example.data.model.EqCategory
 import com.example.data.model.normalizeArtistKey
 import com.example.data.model.normalizeSongKey
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -31,7 +33,7 @@ class BassAiRepository(private val database: AppDatabase) {
     val presetsFlow: Flow<List<EqPresetEntity>> = presetDao.observeAll()
     val hardwareProfilesFlow: Flow<List<HardwareProfileEntity>> = hardwareDao.observeAll()
 
-    suspend fun ensureSeeded() {
+    suspend fun ensureSeeded() = withContext(Dispatchers.IO) {
         val defaultsHw = AppDatabase.defaultHardwareProfiles()
         if (hardwareDao.count() == 0) {
             hardwareDao.upsertAll(defaultsHw)
@@ -58,10 +60,10 @@ class BassAiRepository(private val database: AppDatabase) {
     }
 
     suspend fun findSong(artist: String, title: String): SongClassificationEntity? =
-        songDao.findByKey(normalizeSongKey(artist, title))
+        withContext(Dispatchers.IO) { songDao.findByKey(normalizeSongKey(artist, title)) }
 
     suspend fun findArtist(artist: String): ArtistProfileEntity? =
-        artistDao.findByKey(normalizeArtistKey(artist))
+        withContext(Dispatchers.IO) { artistDao.findByKey(normalizeArtistKey(artist)) }
 
     suspend fun saveSongAndArtistClassification(
         title: String,
@@ -70,7 +72,7 @@ class BassAiRepository(private val database: AppDatabase) {
         source: DecisionSource,
         reason: String,
         confidence: Float = 0.92f
-    ) {
+    ) = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val songKey = normalizeSongKey(artist, title)
         songDao.upsert(
@@ -117,34 +119,34 @@ class BassAiRepository(private val database: AppDatabase) {
         }
     }
 
-    suspend fun deleteSong(songKey: String) = songDao.deleteByKey(songKey)
+    suspend fun deleteSong(songKey: String) = withContext(Dispatchers.IO) { songDao.deleteByKey(songKey) }
 
-    suspend fun deleteArtist(artistKey: String) = artistDao.deleteByKey(artistKey)
+    suspend fun deleteArtist(artistKey: String) = withContext(Dispatchers.IO) { artistDao.deleteByKey(artistKey) }
 
-    suspend fun getPresetById(id: Long): EqPresetEntity? = presetDao.getById(id)
+    suspend fun getPresetById(id: Long): EqPresetEntity? = withContext(Dispatchers.IO) { presetDao.getById(id) }
 
-    suspend fun getFavoriteDefaultPreset(): EqPresetEntity? = presetDao.getFavoriteDefault()
+    suspend fun getFavoriteDefaultPreset(): EqPresetEntity? = withContext(Dispatchers.IO) { presetDao.getFavoriteDefault() }
 
-    suspend fun savePreset(preset: EqPresetEntity): Long = presetDao.insert(preset)
+    suspend fun savePreset(preset: EqPresetEntity): Long = withContext(Dispatchers.IO) { presetDao.insert(preset) }
 
-    suspend fun deletePreset(id: Long) = presetDao.deleteById(id)
+    suspend fun deletePreset(id: Long) = withContext(Dispatchers.IO) { presetDao.deleteById(id) }
 
-    suspend fun setFavoritePreset(id: Long) {
+    suspend fun setFavoritePreset(id: Long) = withContext(Dispatchers.IO) {
         presetDao.clearFavorites()
         presetDao.markFavorite(id)
     }
 
-    suspend fun getAllPresetsSnapshot(): List<EqPresetEntity> = presetDao.getAllSnapshot()
+    suspend fun getAllPresetsSnapshot(): List<EqPresetEntity> = withContext(Dispatchers.IO) { presetDao.getAllSnapshot() }
 
-    suspend fun getHardwareProfileById(id: String): HardwareProfileEntity? = hardwareDao.getById(id)
+    suspend fun getHardwareProfileById(id: String): HardwareProfileEntity? = withContext(Dispatchers.IO) { hardwareDao.getById(id) }
 
-    suspend fun getAllHardwareProfiles(): List<HardwareProfileEntity> = hardwareDao.getAllSnapshot()
+    suspend fun getAllHardwareProfiles(): List<HardwareProfileEntity> = withContext(Dispatchers.IO) { hardwareDao.getAllSnapshot() }
 
-    suspend fun updateHardwareProfile(profile: HardwareProfileEntity) = hardwareDao.upsert(profile)
+    suspend fun updateHardwareProfile(profile: HardwareProfileEntity) = withContext(Dispatchers.IO) { hardwareDao.upsert(profile) }
 
-    suspend fun deleteHardwareProfile(id: String) = hardwareDao.deleteById(id)
+    suspend fun deleteHardwareProfile(id: String) = withContext(Dispatchers.IO) { hardwareDao.deleteById(id) }
 
-    suspend fun exportBackupJson(): String {
+    suspend fun exportBackupJson(): String = withContext(Dispatchers.IO) {
         val root = JSONObject()
         root.put("schemaVersion", 1)
         root.put("app", "BassAI EQ")
@@ -222,10 +224,10 @@ class BassAiRepository(private val database: AppDatabase) {
         }
         root.put("hardwareProfiles", hwArray)
 
-        return root.toString(2)
+        root.toString(2)
     }
 
-    suspend fun importBackupJson(jsonString: String): BackupImportSummary {
+    suspend fun importBackupJson(jsonString: String): BackupImportSummary = withContext(Dispatchers.IO) {
         val root = JSONObject(jsonString)
 
         val existingPresets = presetDao.getAllSnapshot().associateBy { it.name.lowercase() }
@@ -335,7 +337,7 @@ class BassAiRepository(private val database: AppDatabase) {
             hardwareDao.upsertAll(hwToInsert)
         }
 
-        return BackupImportSummary(
+        BackupImportSummary(
             presetsImported = presetsToInsert.size,
             songsImported = songsToInsert.size,
             artistsImported = artistsToInsert.size,

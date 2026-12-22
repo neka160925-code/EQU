@@ -93,7 +93,7 @@ fun MainScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val spectrumState by viewModel.spectrumState.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -102,16 +102,19 @@ fun MainScreen(
     var forceShowPermissionsWizard by rememberSaveable { mutableStateOf(false) }
     var permissionsStatus by remember { mutableStateOf(readRuntimePermissionsStatus(context)) }
 
-    // Pause Visualizer immediately on ON_PAUSE for battery savings; resume on ON_RESUME & refresh permissions
+    // Pause Visualizer automatically on ON_STOP to save CPU and battery; resume on ON_START / ON_RESUME
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
+                Lifecycle.Event.ON_START -> {
+                    viewModel.setVisualizerUiActive(true)
+                }
                 Lifecycle.Event.ON_RESUME -> {
                     permissionsStatus = readRuntimePermissionsStatus(context)
                     viewModel.onAudioPermissionChanged()
                     viewModel.setVisualizerUiActive(true)
                 }
-                Lifecycle.Event.ON_PAUSE -> {
+                Lifecycle.Event.ON_STOP -> {
                     viewModel.setVisualizerUiActive(false)
                 }
                 else -> Unit
@@ -315,17 +318,20 @@ fun MainScreen(
                         when (currentTab) {
                             BassAiTab.STUDIO -> StudioTabContent(
                                 uiState = uiState,
-                                spectrumState = spectrumState,
+                                spectrumFlow = viewModel.spectrumState,
                                 onToggleDsp = viewModel::toggleDsp,
                                 onToggleStrictOffline = viewModel::toggleStrictOfflineMode,
                                 onToggleDynamicLoudness = viewModel::toggleDynamicLoudness,
                                 onRefreshBluetooth = viewModel::refreshBluetooth,
                                 onSelectPreset = viewModel::selectPreset,
                                 onBandChanged = viewModel::updateEqBand,
+                                onBandChangeFinished = viewModel::commitInteractiveDspChanges,
                                 onSubBassKnobChanged = viewModel::updateSubBassKnob,
                                 onPunchKnobChanged = viewModel::updatePunchKnob,
+                                onKnobChangeFinished = viewModel::commitInteractiveDspChanges,
                                 onMomentaryBypassChanged = viewModel::setMomentaryBypass,
                                 onExtraBassChanged = viewModel::setExtraBassDb,
+                                onExtraBassChangeFinished = viewModel::commitExtraBassDb,
                                 onRequestAudioPermission = ::requestAudioVisualizerPermission,
                                 onResetFlat = viewModel::resetEqFlat,
                                 onOpenSavePresetDialog = { showSavePresetDialog = true },
@@ -379,7 +385,8 @@ fun MainScreen(
 
                             BassAiTab.SETTINGS -> SettingsTabContent(
                                 uiState = uiState,
-                                hasAudioVisualizerPermission = spectrumState.hasAudioPermission,
+                                updateState = updateState,
+                                hasAudioVisualizerPermission = permissionsStatus.recordAudioGranted,
                                 onToggleStrictOffline = viewModel::toggleStrictOfflineMode,
                                 onToggleGlobalFallback = viewModel::toggleGlobalFallbackMode,
                                 onToggleMbc = viewModel::toggleMbc,
@@ -387,7 +394,9 @@ fun MainScreen(
                                 onToggleDynamicLoudness = viewModel::toggleDynamicLoudness,
                                 onToggleSmartStereo = viewModel::toggleSmartStereo,
                                 onSpotifyGainOffsetChanged = viewModel::setSpotifyGainOffsetDb,
+                                onSpotifyGainOffsetFinished = viewModel::commitSpotifyGainOffsetDb,
                                 onYoutubeGainOffsetChanged = viewModel::setYoutubeGainOffsetDb,
+                                onYoutubeGainOffsetFinished = viewModel::commitYoutubeGainOffsetDb,
                                 onResetPerAppGainOffsets = viewModel::resetPerAppGainOffsets,
                                 onTileModeChanged = viewModel::setTileActionMode,
                                 onAddPackage = viewModel::addMonitoredPackage,
@@ -407,7 +416,13 @@ fun MainScreen(
                                 onExportJson = { exportLauncher.launch("bassai_eq_backup.json") },
                                 onImportJson = {
                                     importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
-                                }
+                                },
+                                onSaveGithubRepo = viewModel::saveGithubUpdateRepo,
+                                onCheckUpdates = { repo -> viewModel.checkForAppUpdate(repo) },
+                                onDownloadUpdate = { release ->
+                                    viewModel.downloadAndInstallUpdate(context, release)
+                                },
+                                onInstallUpdate = { viewModel.installDownloadedUpdate(context) }
                             )
                         }
                     }

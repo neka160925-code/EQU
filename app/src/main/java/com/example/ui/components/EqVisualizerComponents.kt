@@ -4,6 +4,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -21,10 +22,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material3.FilledTonalButton
@@ -36,13 +39,19 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -51,6 +60,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -61,16 +71,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.SpatialAudio
-import androidx.compose.ui.geometry.CornerRadius
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.model.EQ_FREQUENCY_LABELS
 import com.example.dsp.DspTelemetry
 import com.example.dsp.LimiterLedZone
 import com.example.dsp.SpectrumMeterState
+import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cos
@@ -99,10 +106,139 @@ fun bassReactiveAccentColor(intensity: Float): Color {
     return animated
 }
 
+/**
+ * Isolated live RTA spectrum layer: collects [spectrumFlow] inside its own scope and reads
+ * [State.value] strictly inside [Canvas.onDraw] with [Modifier.graphicsLayer] so high-frequency
+ * Visualizer frames invalidate ONLY the GPU draw layer without recomposing parent UI or sliders.
+ */
+@Composable
+private fun RtaSpectrumCanvasLayer(
+    spectrumFlow: StateFlow<SpectrumMeterState>,
+    smartStereoActive: Boolean,
+    dynamicBassColor: Color,
+    secondaryColor: Color,
+    primaryColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val spectrumState: State<SpectrumMeterState> = spectrumFlow.collectAsStateWithLifecycle()
+
+    Canvas(
+        modifier = modifier
+            .fillMaxSize()
+            .graphicsLayer {}
+    ) {
+        val snapshot = spectrumState.value
+        val fftBars = snapshot.bars
+        if (!snapshot.isVisualizerActive || fftBars.isEmpty()) return@Canvas
+
+        val w = size.width
+        val h = size.height
+        val barCount = fftBars.size
+        val slotWidth = w / barCount.toFloat()
+        val barWidth = (slotWidth * 0.64f).coerceAtLeast(2.dp.toPx())
+        val gap = (slotWidth - barWidth) / 2f
+        val minBarH = 3.dp.toPx()
+        val capH = 2.5.dp.toPx()
+        val barRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+        val capRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
+        val bassEnergy = snapshot.bassEnergy
+
+        for (idx in 0 until barCount) {
+            val clamped = fftBars[idx].coerceIn(0f, 1f)
+            if (clamped > 0.015f) {
+                val barH = (clamped * h * 0.86f).coerceAtLeast(minBarH)
+                val x = idx * slotWidth + gap
+                val topY = h - barH
+                val isLowBar = idx <= 5
+                val barAccent = when {
+                    isLowBar -> dynamicBassColor
+                    idx >= 15 && smartStereoActive -> secondaryColor
+                    else -> primaryColor
+                }
+                val barAlpha = if (isLowBar) {
+                    (0.26f + bassEnergy * 0.34f).coerceAtMost(0.64f)
+                } else {
+                    0.22f + clamped * 0.24f
+                }
+
+                // Zero-allocation bar fill (no per-bar Brush allocation in onDraw)
+                drawRoundRect(
+                    color = barAccent.copy(alpha = barAlpha * 0.55f),
+                    topLeft = Offset(x, topY),
+                    size = Size(barWidth, barH),
+                    cornerRadius = barRadius
+                )
+                // Bright RTA peak cap
+                drawRoundRect(
+                    color = barAccent.copy(alpha = (barAlpha + 0.30f).coerceAtMost(0.95f)),
+                    topLeft = Offset(x, topY),
+                    size = Size(barWidth, capH),
+                    cornerRadius = capRadius
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Isolated RTA permission/status badge that only recomposes when permission or active boolean
+ * changes, never on per-frame FFT ticks.
+ */
+@Composable
+private fun RtaStatusOverlay(
+    spectrumFlow: StateFlow<SpectrumMeterState>,
+    primaryColor: Color,
+    secondaryColor: Color,
+    mutedColor: Color,
+    onRequestAudioPermission: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val spectrumState = spectrumFlow.collectAsStateWithLifecycle()
+    val hasPermission by remember { derivedStateOf { spectrumState.value.hasAudioPermission } }
+    val isActive by remember { derivedStateOf { spectrumState.value.isVisualizerActive } }
+
+    if (!hasPermission) {
+        Surface(
+            color = secondaryColor.copy(alpha = 0.18f),
+            shape = RoundedCornerShape(8.dp),
+            modifier = modifier
+                .border(1.dp, secondaryColor.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                .clickable(onClick = onRequestAudioPermission)
+                .testTag("enable_visualizer_button")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Mic,
+                    contentDescription = "Activar analizador de espectro en vivo",
+                    tint = secondaryColor,
+                    modifier = Modifier.size(13.dp)
+                )
+                Text(
+                    text = "Activar Espectro RTA",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = secondaryColor,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    } else {
+        Text(
+            text = if (isActive) "RTA EN VIVO" else "RTA EN ESPERA",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (isActive) primaryColor.copy(alpha = 0.85f) else mutedColor.copy(alpha = 0.65f),
+            modifier = modifier
+        )
+    }
+}
+
 @Composable
 fun EqResponseCurveCanvas(
     appliedBandsDb: List<Float>,
-    spectrumState: SpectrumMeterState,
+    spectrumFlow: StateFlow<SpectrumMeterState>,
     mbcLowActive: Boolean,
     highPassSubsonicActive: Boolean,
     smartStereoActive: Boolean,
@@ -119,11 +255,22 @@ fun EqResponseCurveCanvas(
     val surfaceLow = MaterialTheme.colorScheme.surfaceContainerLowest
     val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
 
-    val bassIntensity = remember(appliedBandsDb, spectrumState.bassEnergy) {
-        (computeBassIntensity(appliedBandsDb) * 0.65f + spectrumState.bassEnergy * 0.55f).coerceIn(0f, 1f)
+    val bassIntensity = remember(appliedBandsDb) {
+        computeBassIntensity(appliedBandsDb)
     }
     val dynamicBassColor = bassReactiveAccentColor(bassIntensity)
     val effectiveActive = isEnabled && !isMomentaryBypassed
+
+    // Reusable paths & scratch arrays (zero Path / FloatArray allocations inside onDraw)
+    val linePath = remember { Path() }
+    val fillPath = remember { Path() }
+    val ghostPath = remember { Path() }
+    val pointY = remember { FloatArray(10) }
+    val ghostY = remember { FloatArray(10) }
+    val subsonicDash = remember { PathEffect.dashPathEffect(floatArrayOf(5f, 5f)) }
+    val gridDash = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 6f)) }
+    val ghostDash = remember { PathEffect.dashPathEffect(floatArrayOf(8f, 6f)) }
+    val gridFractions = remember { floatArrayOf(0.12f, 0.31f, 0.50f, 0.69f, 0.88f) }
 
     Box(
         modifier = modifier
@@ -136,18 +283,22 @@ fun EqResponseCurveCanvas(
                 color = if (isMomentaryBypassed) {
                     tertiaryColor.copy(alpha = 0.8f)
                 } else {
-                    dynamicBassColor.copy(alpha = 0.35f + spectrumState.bassEnergy * 0.35f)
+                    dynamicBassColor.copy(alpha = 0.45f)
                 },
                 shape = RoundedCornerShape(18.dp)
             )
             .padding(horizontal = 12.dp, vertical = 12.dp)
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
+        // Layer 1: Static Studio Grid & DSP Zone Guides (redraws only on config toggle)
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {}
+        ) {
             val w = size.width
             val h = size.height
-            val bands = if (appliedBandsDb.size == 10) appliedBandsDb else List(10) { 0f }
 
-            // 1. Subsonic Filter Zone (<45 Hz)
+            // Subsonic Filter Zone (<45 Hz)
             val subsonicWidth = w * 0.13f
             val subsonicColor = if (highPassSubsonicActive) errorColor else primaryColor
             drawRect(
@@ -167,10 +318,10 @@ fun EqResponseCurveCanvas(
                 start = Offset(subsonicWidth, 0f),
                 end = Offset(subsonicWidth, h),
                 strokeWidth = 1.2f,
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 5f))
+                pathEffect = subsonicDash
             )
 
-            // 2. MBC Centered Bass Zone (<120 Hz)
+            // MBC Centered Bass Zone (<120 Hz)
             if (mbcLowActive && effectiveActive) {
                 val mbcZoneWidth = w * 0.25f
                 drawRect(
@@ -187,7 +338,7 @@ fun EqResponseCurveCanvas(
                 )
             }
 
-            // 2b. Smart Stereo Aperture Zone (2 kHz - 8 kHz = ~62% to 90% width)
+            // Smart Stereo Aperture Zone (2 kHz - 8 kHz)
             if (smartStereoActive && effectiveActive) {
                 val stereoStart = w * 0.62f
                 val stereoEnd = w * 0.90f
@@ -207,16 +358,15 @@ fun EqResponseCurveCanvas(
                 )
             }
 
-            // 3. Studio Grid (+12, +6, 0, -6, -12 dB)
-            val gridFractions = listOf(0.12f, 0.31f, 0.50f, 0.69f, 0.88f)
-            gridFractions.forEachIndexed { idx, frac ->
-                val y = h * frac
+            // Horizontal Studio Grid (+12, +6, 0, -6, -12 dB)
+            for (idx in gridFractions.indices) {
+                val y = h * gridFractions[idx]
                 drawLine(
                     color = if (idx == 2) outlineColor else outlineColor.copy(alpha = 0.32f),
                     start = Offset(0f, y),
                     end = Offset(w, y),
                     strokeWidth = if (idx == 2) 1.5f else 1f,
-                    pathEffect = if (idx == 2) null else PathEffect.dashPathEffect(floatArrayOf(6f, 6f))
+                    pathEffect = if (idx == 2) null else gridDash
                 )
             }
 
@@ -231,106 +381,68 @@ fun EqResponseCurveCanvas(
                     strokeWidth = 1f
                 )
             }
+        }
 
-            // 3b. Live FFT Spectrum Analyzer Bars behind the EQ curve (reacting to real Visualizer audio)
-            val fftBars = spectrumState.bars
-            if (spectrumState.isVisualizerActive && fftBars.isNotEmpty()) {
-                val barCount = fftBars.size
-                val slotWidth = w / barCount.toFloat()
-                val barWidth = (slotWidth * 0.64f).coerceAtLeast(2.dp.toPx())
-                val gap = (slotWidth - barWidth) / 2f
+        // Layer 2: Dedicated Zero-Recomposition Live FFT Spectrum Canvas
+        RtaSpectrumCanvasLayer(
+            spectrumFlow = spectrumFlow,
+            smartStereoActive = smartStereoActive,
+            dynamicBassColor = dynamicBassColor,
+            secondaryColor = secondaryColor,
+            primaryColor = primaryColor
+        )
 
-                fftBars.forEachIndexed { idx, magnitude ->
-                    val clamped = magnitude.coerceIn(0f, 1f)
-                    if (clamped > 0.015f) {
-                        val barH = (clamped * h * 0.86f).coerceAtLeast(3.dp.toPx())
-                        val x = idx * slotWidth + gap
-                        val topY = h - barH
-                        val isLowBar = idx <= 5
-                        val barAccent = when {
-                            isLowBar -> dynamicBassColor
-                            idx >= 15 && smartStereoActive -> secondaryColor
-                            else -> primaryColor
-                        }
-                        val barAlpha = if (isLowBar) {
-                            (0.28f + spectrumState.bassEnergy * 0.36f).coerceAtMost(0.68f)
-                        } else {
-                            0.26f + clamped * 0.24f
-                        }
-                        drawRoundRect(
-                            brush = Brush.verticalGradient(
-                                colors = listOf(
-                                    barAccent.copy(alpha = barAlpha),
-                                    barAccent.copy(alpha = barAlpha * 0.22f)
-                                ),
-                                startY = topY,
-                                endY = h
-                            ),
-                            topLeft = Offset(x, topY),
-                            size = Size(barWidth, barH),
-                            cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
-                        )
-                        // Bright RTA peak cap
-                        drawRoundRect(
-                            color = barAccent.copy(alpha = (barAlpha + 0.28f).coerceAtMost(0.95f)),
-                            topLeft = Offset(x, topY),
-                            size = Size(barWidth, 2.5.dp.toPx()),
-                            cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
-                        )
-                    }
+        // Layer 3: Smooth Bezier EQ Response Curve (zero object allocations in onDraw)
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {}
+        ) {
+            val w = size.width
+            val h = size.height
+            val stepX = w / 9f
+            val topPad = h * 0.12f
+            val spanY = h * 0.76f
+
+            for (idx in 0 until 10) {
+                val rawDb = if (idx < appliedBandsDb.size) appliedBandsDb[idx] else 0f
+                val displayDb = if (effectiveActive) rawDb.coerceIn(-12f, 12f) else 0f
+                pointY[idx] = topPad + ((12f - displayDb) / 24f) * spanY
+                if (isMomentaryBypassed) {
+                    ghostY[idx] = topPad + ((12f - rawDb.coerceIn(-12f, 12f)) / 24f) * spanY
                 }
             }
 
-            // 4. Compute Smooth Bezier Curve Points
-            val points = bands.mapIndexed { idx, db ->
-                val displayDb = if (effectiveActive) db.coerceIn(-12f, 12f) else 0f
-                val normalized = (12f - displayDb) / 24f
-                val y = (h * 0.12f) + normalized * (h * 0.76f)
-                Offset(idx * stepX, y)
-            }
-
-            // Ghost EQ curve while momentarily bypassed
             if (isMomentaryBypassed) {
-                val ghostPoints = bands.mapIndexed { idx, db ->
-                    val normalized = (12f - db.coerceIn(-12f, 12f)) / 24f
-                    val y = (h * 0.12f) + normalized * (h * 0.76f)
-                    Offset(idx * stepX, y)
-                }
-                val ghostPath = Path().apply {
-                    moveTo(ghostPoints.first().x, ghostPoints.first().y)
-                    for (i in 0 until ghostPoints.lastIndex) {
-                        val p0 = ghostPoints[i]
-                        val p1 = ghostPoints[i + 1]
-                        val cx = (p0.x + p1.x) / 2f
-                        cubicTo(cx, p0.y, cx, p1.y, p1.x, p1.y)
-                    }
+                ghostPath.reset()
+                ghostPath.moveTo(0f, ghostY[0])
+                for (i in 0 until 9) {
+                    val x0 = i * stepX
+                    val x1 = (i + 1) * stepX
+                    val cx = (x0 + x1) * 0.5f
+                    ghostPath.cubicTo(cx, ghostY[i], cx, ghostY[i + 1], x1, ghostY[i + 1])
                 }
                 drawPath(
                     path = ghostPath,
                     color = mutedColor.copy(alpha = 0.35f),
-                    style = Stroke(
-                        width = 2f,
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f))
-                    )
+                    style = Stroke(width = 2f, pathEffect = ghostDash)
                 )
             }
 
-            val linePath = Path().apply {
-                moveTo(points.first().x, points.first().y)
-                for (i in 0 until points.lastIndex) {
-                    val p0 = points[i]
-                    val p1 = points[i + 1]
-                    val cx = (p0.x + p1.x) / 2f
-                    cubicTo(cx, p0.y, cx, p1.y, p1.x, p1.y)
-                }
+            linePath.reset()
+            linePath.moveTo(0f, pointY[0])
+            for (i in 0 until 9) {
+                val x0 = i * stepX
+                val x1 = (i + 1) * stepX
+                val cx = (x0 + x1) * 0.5f
+                linePath.cubicTo(cx, pointY[i], cx, pointY[i + 1], x1, pointY[i + 1])
             }
 
-            val fillPath = Path().apply {
-                addPath(linePath)
-                lineTo(points.last().x, h)
-                lineTo(points.first().x, h)
-                close()
-            }
+            fillPath.reset()
+            fillPath.addPath(linePath)
+            fillPath.lineTo(9f * stepX, h)
+            fillPath.lineTo(0f, h)
+            fillPath.close()
 
             val strokeLeadColor = if (effectiveActive) dynamicBassColor else tertiaryColor
             drawPath(
@@ -344,7 +456,6 @@ fun EqResponseCurveCanvas(
                 )
             )
 
-            // Outer OLED neon bloom
             if (effectiveActive) {
                 drawPath(
                     path = linePath,
@@ -359,7 +470,6 @@ fun EqResponseCurveCanvas(
                 )
             }
 
-            // Crisp core Bezier trace
             drawPath(
                 path = linePath,
                 brush = Brush.horizontalGradient(
@@ -372,15 +482,15 @@ fun EqResponseCurveCanvas(
                 style = Stroke(width = 3.5f, cap = StrokeCap.Round)
             )
 
-            // Frequency control nodes
-            points.forEachIndexed { idx, pt ->
+            for (idx in 0 until 10) {
                 val nodeColor = when {
                     !effectiveActive -> mutedColor
                     idx <= 2 -> dynamicBassColor
                     else -> secondaryColor
                 }
-                drawCircle(color = surfaceLow, radius = 6.5f, center = pt)
-                drawCircle(color = nodeColor, radius = 4f, center = pt)
+                val center = Offset(idx * stepX, pointY[idx])
+                drawCircle(color = surfaceLow, radius = 6.5f, center = center)
+                drawCircle(color = nodeColor, radius = 4f, center = center)
             }
         }
 
@@ -398,7 +508,7 @@ fun EqResponseCurveCanvas(
             )
         }
 
-        // Top-Right Status Badge (Bypass A/B or Smart Stereo / RTA Live)
+        // Top-Right Status Badge
         Surface(
             color = when {
                 isMomentaryBypassed -> tertiaryColor.copy(alpha = 0.24f)
@@ -421,44 +531,15 @@ fun EqResponseCurveCanvas(
             )
         }
 
-        // Bottom-Right Live Spectrum Activation Pill if RECORD_AUDIO permission not granted yet
-        if (!spectrumState.hasAudioPermission) {
-            Surface(
-                color = secondaryColor.copy(alpha = 0.18f),
-                shape = RoundedCornerShape(8.dp),
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .border(1.dp, secondaryColor.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
-                    .clickable(onClick = onRequestAudioPermission)
-                    .testTag("enable_visualizer_button")
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Mic,
-                        contentDescription = "Activar analizador de espectro en vivo",
-                        tint = secondaryColor,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    Text(
-                        text = "Activar Espectro RTA",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = secondaryColor,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-        } else {
-            Text(
-                text = if (spectrumState.isVisualizerActive) "RTA EN VIVO" else "RTA EN ESPERA",
-                style = MaterialTheme.typography.labelSmall,
-                color = if (spectrumState.isVisualizerActive) primaryColor.copy(alpha = 0.85f) else mutedColor.copy(alpha = 0.65f),
-                modifier = Modifier.align(Alignment.BottomEnd)
-            )
-        }
+        // Bottom-Right Live Spectrum Activation Pill / Status (isolated scope)
+        RtaStatusOverlay(
+            spectrumFlow = spectrumFlow,
+            primaryColor = primaryColor,
+            secondaryColor = secondaryColor,
+            mutedColor = mutedColor,
+            onRequestAudioPermission = onRequestAudioPermission,
+            modifier = Modifier.align(Alignment.BottomEnd)
+        )
 
         Text(
             text = "-12 dB",
@@ -470,17 +551,96 @@ fun EqResponseCurveCanvas(
 }
 
 /**
+ * Isolated 16-segment Limiter GR LED Canvas: reads deferred [spectrumStateProvider] exclusively
+ * inside [Canvas.onDraw] with [Modifier.graphicsLayer] so LED updates never trigger recomposition.
+ */
+@Composable
+private fun LimiterLedSegmentsCanvas(
+    spectrumStateProvider: () -> SpectrumMeterState,
+    safeColor: Color,
+    warnColor: Color,
+    clipColor: Color,
+    inactiveLed: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(14.dp)
+            .graphicsLayer {}
+    ) {
+        val snapshot = spectrumStateProvider()
+        val segments = 16
+        val gapPx = 3.dp.toPx()
+        val segW = (size.width - gapPx * (segments - 1)) / segments
+        val grNorm = (snapshot.gainReductionDb / 8f).coerceIn(0f, 1f)
+        val peakNorm = (snapshot.peakHoldGrDb / 8f).coerceIn(0f, 1f)
+        val activeCount = (grNorm * segments).toInt()
+        val peakIndex = ((peakNorm * segments).toInt() - 1).coerceIn(-1, segments - 1)
+        val corner = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+
+        for (i in 0 until segments) {
+            val segColor = when {
+                i < 7 -> safeColor
+                i < 12 -> warnColor
+                else -> clipColor
+            }
+            val isLit = i < activeCount
+            val isPeakHold = i == peakIndex && peakNorm > 0.03f
+            val drawColor = when {
+                isLit -> segColor
+                isPeakHold -> segColor.copy(alpha = 0.9f)
+                else -> inactiveLed
+            }
+            drawRoundRect(
+                color = drawColor,
+                topLeft = Offset(i * (segW + gapPx), 0f),
+                size = Size(segW, size.height),
+                cornerRadius = corner
+            )
+        }
+    }
+}
+
+@Composable
+private fun LimiterGrReadoutText(
+    spectrumState: State<SpectrumMeterState>,
+    statusColor: Color
+) {
+    val grTenths by remember {
+        derivedStateOf {
+            val s = spectrumState.value
+            if (s.isVisualizerActive) (s.gainReductionDb * 10f).toInt().coerceAtLeast(0) else -1
+        }
+    }
+    Text(
+        text = if (grTenths >= 0) {
+            String.format(Locale.US, "GR -%.1f dB", grTenths / 10f)
+        } else {
+            "GR 0.0 dB"
+        },
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.Bold,
+        color = statusColor
+    )
+}
+
+/**
  * Hardware-style Limiter Gain Reduction (GR) LED Meter.
- * Lights up in real time when the master limiter (-1.0 dB, 10:1) catches peaks,
- * warning the user with green -> amber -> red LEDs if approaching saturation.
+ * Collects [spectrumFlow] in its own isolated scope so the parent screen and EQ sliders never recompose.
  */
 @Composable
 fun LimiterGainReductionLedBar(
-    spectrumState: SpectrumMeterState,
+    spectrumFlow: StateFlow<SpectrumMeterState>,
     limiterEnabled: Boolean,
     onRequestAudioPermission: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val spectrumState = spectrumFlow.collectAsStateWithLifecycle()
+    val hasAudioPermission by remember { derivedStateOf { spectrumState.value.hasAudioPermission } }
+    val isVisualizerActive by remember { derivedStateOf { spectrumState.value.isVisualizerActive } }
+    val limiterZone by remember { derivedStateOf { spectrumState.value.limiterZone } }
+
     val safeColor = MaterialTheme.colorScheme.primary
     val warnColor = MaterialTheme.colorScheme.tertiary
     val clipColor = MaterialTheme.colorScheme.error
@@ -489,22 +649,22 @@ fun LimiterGainReductionLedBar(
 
     val statusColor by animateColorAsState(
         targetValue = when {
-            !spectrumState.hasAudioPermission || !spectrumState.isVisualizerActive -> mutedColor
-            spectrumState.limiterZone == LimiterLedZone.CLIP_WARNING -> clipColor
-            spectrumState.limiterZone == LimiterLedZone.LIMITING -> warnColor
-            spectrumState.limiterZone == LimiterLedZone.SAFE -> safeColor
+            !hasAudioPermission || !isVisualizerActive -> mutedColor
+            limiterZone == LimiterLedZone.CLIP_WARNING -> clipColor
+            limiterZone == LimiterLedZone.LIMITING -> warnColor
+            limiterZone == LimiterLedZone.SAFE -> safeColor
             else -> mutedColor
         },
         label = "limiter_led_status"
     )
 
     val statusLabel = when {
-        !spectrumState.hasAudioPermission -> "REQUIERE PERMISO"
-        !spectrumState.isVisualizerActive -> "SIN SEÑAL"
-        spectrumState.limiterZone == LimiterLedZone.CLIP_WARNING ->
+        !hasAudioPermission -> "REQUIERE PERMISO"
+        !isVisualizerActive -> "SIN SEÑAL"
+        limiterZone == LimiterLedZone.CLIP_WARNING ->
             if (limiterEnabled) "PICO ALTO · LIMITANDO" else "¡CERCA DE SATURACIÓN!"
-        spectrumState.limiterZone == LimiterLedZone.LIMITING -> "LIMITADOR ACTIVO"
-        spectrumState.limiterZone == LimiterLedZone.SAFE -> "SEÑAL LIMPIA"
+        limiterZone == LimiterLedZone.LIMITING -> "LIMITADOR ACTIVO"
+        limiterZone == LimiterLedZone.SAFE -> "SEÑAL LIMPIA"
         else -> "EN ESPERA"
     }
 
@@ -515,7 +675,7 @@ fun LimiterGainReductionLedBar(
             .fillMaxWidth()
             .border(
                 width = 1.dp,
-                color = if (spectrumState.limiterZone == LimiterLedZone.CLIP_WARNING) {
+                color = if (limiterZone == LimiterLedZone.CLIP_WARNING) {
                     clipColor.copy(alpha = 0.75f)
                 } else {
                     statusColor.copy(alpha = 0.35f)
@@ -523,7 +683,7 @@ fun LimiterGainReductionLedBar(
                 shape = RoundedCornerShape(14.dp)
             )
             .then(
-                if (!spectrumState.hasAudioPermission) {
+                if (!hasAudioPermission) {
                     Modifier.clickable(onClick = onRequestAudioPermission)
                 } else {
                     Modifier
@@ -546,7 +706,6 @@ fun LimiterGainReductionLedBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
-                    // Glowing hardware LED indicator dot
                     Box(
                         modifier = Modifier
                             .size(10.dp)
@@ -573,53 +732,19 @@ fun LimiterGainReductionLedBar(
                     }
                 }
 
-                Text(
-                    text = if (spectrumState.isVisualizerActive) {
-                        String.format(Locale.US, "GR -%.1f dB", spectrumState.gainReductionDb)
-                    } else {
-                        "GR 0.0 dB"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = statusColor
+                LimiterGrReadoutText(
+                    spectrumState = spectrumState,
+                    statusColor = statusColor
                 )
             }
 
-            // 16-Segment Studio LED Bar (Gain Reduction 0..8 dB scale)
-            Canvas(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(14.dp)
-            ) {
-                val segments = 16
-                val gapPx = 3.dp.toPx()
-                val segW = (size.width - gapPx * (segments - 1)) / segments
-                val grNorm = (spectrumState.gainReductionDb / 8f).coerceIn(0f, 1f)
-                val peakNorm = (spectrumState.peakHoldGrDb / 8f).coerceIn(0f, 1f)
-                val activeCount = (grNorm * segments).toInt()
-                val peakIndex = ((peakNorm * segments).toInt() - 1).coerceIn(-1, segments - 1)
-
-                for (i in 0 until segments) {
-                    val segColor = when {
-                        i < 7 -> safeColor
-                        i < 12 -> warnColor
-                        else -> clipColor
-                    }
-                    val isLit = i < activeCount
-                    val isPeakHold = i == peakIndex && peakNorm > 0.03f
-                    val drawColor = when {
-                        isLit -> segColor
-                        isPeakHold -> segColor.copy(alpha = 0.9f)
-                        else -> inactiveLed
-                    }
-                    drawRoundRect(
-                        color = drawColor,
-                        topLeft = Offset(i * (segW + gapPx), 0f),
-                        size = Size(segW, size.height),
-                        cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
-                    )
-                }
-            }
+            LimiterLedSegmentsCanvas(
+                spectrumStateProvider = { spectrumState.value },
+                safeColor = safeColor,
+                warnColor = warnColor,
+                clipColor = clipColor,
+                inactiveLed = inactiveLed
+            )
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -653,7 +778,8 @@ fun LimiterGainReductionLedBar(
 
 /**
  * Custom hardware-style rotary knob with 270-degree luminous progress arc,
- * machined OLED metallic dial, vertical drag adjustment, and double-tap reset to 0 dB.
+ * machined OLED metallic dial, smooth vertical drag (no pointerInput restarts mid-drag),
+ * and double-tap reset to 0 dB.
  */
 @Composable
 fun RotaryHardwareKnob(
@@ -662,10 +788,15 @@ fun RotaryHardwareKnob(
     valueDb: Float,
     valueRange: ClosedFloatingPointRange<Float> = -6f..12f,
     onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit = {},
     modifier: Modifier = Modifier,
     testTag: String = ""
 ) {
     val haptic = LocalHapticFeedback.current
+    val latestValueDb by rememberUpdatedState(valueDb)
+    val latestOnValueChange by rememberUpdatedState(onValueChange)
+    val latestOnFinished by rememberUpdatedState(onValueChangeFinished)
+
     val normalized = ((valueDb - valueRange.start) / (valueRange.endInclusive - valueRange.start))
         .coerceIn(0f, 1f)
 
@@ -688,29 +819,43 @@ fun RotaryHardwareKnob(
                     detectTapGestures(
                         onDoubleTap = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onValueChange(0f)
+                            latestOnValueChange(0f)
+                            latestOnFinished()
                         }
                     )
                 }
-                .pointerInput(valueDb, valueRange) {
-                    var currentVal = valueDb
-                    detectVerticalDragGestures { change, dragAmount ->
+                .pointerInput(valueRange) {
+                    var currentVal = latestValueDb
+                    detectVerticalDragGestures(
+                        onDragStart = {
+                            currentVal = latestValueDb
+                        },
+                        onDragEnd = {
+                            latestOnFinished()
+                        },
+                        onDragCancel = {
+                            latestOnFinished()
+                        }
+                    ) { change, dragAmount ->
                         change.consume()
                         val deltaDb = -dragAmount * 0.08f
                         currentVal = (currentVal + deltaDb).coerceIn(valueRange.start, valueRange.endInclusive)
-                        onValueChange(currentVal)
+                        latestOnValueChange(currentVal)
                     }
                 },
             contentAlignment = Alignment.Center
         ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {}
+            ) {
                 val center = Offset(size.width / 2f, size.height / 2f)
                 val outerRadius = (size.minDimension / 2f) - 6.dp.toPx()
                 val arcRadius = outerRadius - 4.dp.toPx()
                 val startAngle = 135f
                 val maxSweep = 270f
 
-                // Perimeter calibration ticks (15 marks)
                 for (i in 0..14) {
                     val frac = i / 14f
                     val angleDeg = startAngle + frac * maxSweep
@@ -733,7 +878,6 @@ fun RotaryHardwareKnob(
                     )
                 }
 
-                // Background 270-degree track
                 drawArc(
                     color = trackColor,
                     startAngle = startAngle,
@@ -744,7 +888,6 @@ fun RotaryHardwareKnob(
                     style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round)
                 )
 
-                // Luminous glow behind active progress arc
                 val sweep = maxSweep * normalized
                 if (sweep > 1f) {
                     drawArc(
@@ -767,7 +910,6 @@ fun RotaryHardwareKnob(
                     )
                 }
 
-                // Machined hardware knob body
                 val bodyRadius = arcRadius - 10.dp.toPx()
                 drawCircle(
                     brush = Brush.radialGradient(
@@ -785,7 +927,6 @@ fun RotaryHardwareKnob(
                     style = Stroke(width = 1.2.dp.toPx())
                 )
 
-                // Rotating indicator notch
                 val pointerAngleRad = (startAngle + sweep) * (PI / 180.0)
                 val pStart = Offset(
                     center.x + (cos(pointerAngleRad) * (bodyRadius * 0.36f)).toFloat(),
@@ -804,7 +945,6 @@ fun RotaryHardwareKnob(
                 )
             }
 
-            // Center dB readout inside the dial
             Text(
                 text = String.format(Locale.US, "%+.1f", valueDb),
                 style = MaterialTheme.typography.labelMedium,
@@ -842,6 +982,7 @@ fun MomentaryBypassButton(
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
+    val latestOnBypass by rememberUpdatedState(onBypassChanged)
     val bgColor by animateColorAsState(
         targetValue = if (isBypassed) {
             MaterialTheme.colorScheme.tertiaryContainer
@@ -875,9 +1016,9 @@ fun MomentaryBypassButton(
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onBypassChanged(true)
+                    latestOnBypass(true)
                     waitForUpOrCancellation()
-                    onBypassChanged(false)
+                    latestOnBypass(false)
                 }
             }
             .testTag("ab_bypass_button"),
@@ -911,23 +1052,35 @@ fun MomentaryBypassButton(
 fun TenBandEqualizerDeck(
     userBandsDb: List<Float>,
     telemetry: DspTelemetry,
-    spectrumState: SpectrumMeterState,
+    spectrumFlow: StateFlow<SpectrumMeterState>,
     limiterEnabled: Boolean,
     extraBassDb: Float,
     onBandChanged: (Int, Float) -> Unit,
+    onBandChangeFinished: () -> Unit,
     onSubBassKnobChanged: (Float) -> Unit,
     onPunchKnobChanged: (Float) -> Unit,
+    onKnobChangeFinished: () -> Unit,
     onMomentaryBypassChanged: (Boolean) -> Unit,
     onExtraBassChanged: (Float) -> Unit,
+    onExtraBassChangeFinished: (Float) -> Unit,
     onRequestAudioPermission: () -> Unit,
     onResetFlat: () -> Unit,
     onSavePresetClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val bassIntensity = remember(telemetry.appliedBandsDb, spectrumState.bassEnergy) {
-        (computeBassIntensity(telemetry.appliedBandsDb) * 0.65f + spectrumState.bassEnergy * 0.55f).coerceIn(0f, 1f)
+    val bassIntensity = remember(telemetry.appliedBandsDb) {
+        computeBassIntensity(telemetry.appliedBandsDb)
     }
     val dynamicBorder = bassReactiveAccentColor(bassIntensity)
+
+    // Local slider drag state prevents DataStore roundtrip jitter during continuous drag
+    var localExtraBass by remember { mutableFloatStateOf(extraBassDb) }
+    var isDraggingExtraBass by remember { mutableStateOf(false) }
+    LaunchedEffect(extraBassDb) {
+        if (!isDraggingExtraBass) {
+            localExtraBass = extraBassDb
+        }
+    }
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -1012,10 +1165,10 @@ fun TenBandEqualizerDeck(
                 }
             }
 
-            // Live Smooth Bezier Curve + Real-Time Visualizer FFT Spectrum + Subsonic Filter Zone
+            // Live Smooth Bezier Curve + Isolated Zero-Recomposition FFT Spectrum Canvas
             EqResponseCurveCanvas(
                 appliedBandsDb = telemetry.appliedBandsDb,
-                spectrumState = spectrumState,
+                spectrumFlow = spectrumFlow,
                 mbcLowActive = telemetry.mbcLowBandActive,
                 highPassSubsonicActive = telemetry.highPassSubsonicActive,
                 smartStereoActive = telemetry.smartStereoActive,
@@ -1024,9 +1177,9 @@ fun TenBandEqualizerDeck(
                 onRequestAudioPermission = onRequestAudioPermission
             )
 
-            // Hardware Limiter Gain Reduction LED Meter
+            // Isolated Hardware Limiter Gain Reduction LED Meter
             LimiterGainReductionLedBar(
-                spectrumState = spectrumState,
+                spectrumFlow = spectrumFlow,
                 limiterEnabled = limiterEnabled,
                 onRequestAudioPermission = onRequestAudioPermission
             )
@@ -1061,6 +1214,7 @@ fun TenBandEqualizerDeck(
                         subLabel = "31 – 62 Hz",
                         valueDb = userBandsDb.getOrElse(0) { 0f },
                         onValueChange = onSubBassKnobChanged,
+                        onValueChangeFinished = onKnobChangeFinished,
                         testTag = "knob_subbass"
                     )
                     RotaryHardwareKnob(
@@ -1068,12 +1222,13 @@ fun TenBandEqualizerDeck(
                         subLabel = "125 Hz",
                         valueDb = userBandsDb.getOrElse(2) { 0f },
                         onValueChange = onPunchKnobChanged,
+                        onValueChangeFinished = onKnobChangeFinished,
                         testTag = "knob_punch"
                     )
                 }
             }
 
-            // DSP Safety Telemetry Strip (Pre-amp + App Trim, Loudness, Smart Stereo, MBC)
+            // DSP Safety Telemetry Strip
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1132,6 +1287,7 @@ fun TenBandEqualizerDeck(
                         isBassBand = index <= 2,
                         bassAccent = dynamicBorder,
                         onGainChange = { newVal -> onBandChanged(index, newVal) },
+                        onGainChangeFinished = onBandChangeFinished,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
@@ -1140,7 +1296,7 @@ fun TenBandEqualizerDeck(
                 }
             }
 
-            // Extra Bass Boost Slider
+            // Extra Bass Boost Slider (instant in-memory DSP update + debounced/on-release persistence)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1164,7 +1320,7 @@ fun TenBandEqualizerDeck(
                         shape = RoundedCornerShape(8.dp)
                     ) {
                         Text(
-                            text = String.format(Locale.US, "+%.1f dB", extraBassDb),
+                            text = String.format(Locale.US, "+%.1f dB", localExtraBass),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
                             color = dynamicBorder,
@@ -1173,8 +1329,16 @@ fun TenBandEqualizerDeck(
                     }
                 }
                 Slider(
-                    value = extraBassDb,
-                    onValueChange = onExtraBassChanged,
+                    value = localExtraBass,
+                    onValueChange = { newVal ->
+                        isDraggingExtraBass = true
+                        localExtraBass = newVal
+                        onExtraBassChanged(newVal)
+                    },
+                    onValueChangeFinished = {
+                        isDraggingExtraBass = false
+                        onExtraBassChangeFinished(localExtraBass)
+                    },
                     valueRange = 0f..8f,
                     steps = 15,
                     colors = SliderDefaults.colors(
@@ -1198,11 +1362,14 @@ private fun VerticalEqBandFader(
     isBassBand: Boolean,
     bassAccent: Color,
     onGainChange: (Float) -> Unit,
+    onGainChangeFinished: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val activeColor = if (isBassBand) bassAccent else MaterialTheme.colorScheme.secondary
     val trackBg = MaterialTheme.colorScheme.surfaceContainerHighest
     var trackHeightPx by remember { mutableFloatStateOf(1f) }
+    val latestOnGainChange by rememberUpdatedState(onGainChange)
+    val latestOnFinished by rememberUpdatedState(onGainChangeFinished)
 
     Column(
         modifier = modifier,
@@ -1227,20 +1394,28 @@ private fun VerticalEqBandFader(
                     detectTapGestures { offset ->
                         val ratio = 1f - (offset.y / trackHeightPx).coerceIn(0f, 1f)
                         val db = ((ratio * 24f) - 12f).coerceIn(-12f, 12f)
-                        onGainChange(db)
+                        latestOnGainChange(db)
+                        latestOnFinished()
                     }
                 }
                 .pointerInput(Unit) {
-                    detectVerticalDragGestures { change, _ ->
+                    detectVerticalDragGestures(
+                        onDragEnd = { latestOnFinished() },
+                        onDragCancel = { latestOnFinished() }
+                    ) { change, _ ->
                         change.consume()
                         val ratio = 1f - (change.position.y / trackHeightPx).coerceIn(0f, 1f)
                         val db = ((ratio * 24f) - 12f).coerceIn(-12f, 12f)
-                        onGainChange(db)
+                        latestOnGainChange(db)
                     }
                 },
             contentAlignment = Alignment.Center
         ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {}
+            ) {
                 val cx = size.width / 2f
                 val topPad = 8.dp.toPx()
                 val bottomPad = 8.dp.toPx()

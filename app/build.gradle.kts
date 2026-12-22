@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.util.Properties
 
 plugins {
   alias(libs.plugins.android.application)
@@ -8,16 +9,37 @@ plugins {
   alias(libs.plugins.google.services)
 }
 
+val localProperties = Properties().apply {
+  val localFile = rootProject.file("local.properties")
+  if (localFile.exists()) {
+    localFile.inputStream().use { load(it) }
+  }
+}
+
+val resolvedGeminiApiKey: String =
+  System.getenv("GEMINI_API_KEY")
+    ?: localProperties.getProperty("GEMINI_API_KEY")
+    ?: ""
+
+val dynamicVersionName: String =
+  project.findProperty("versionName")?.toString()?.takeIf { it.isNotBlank() } ?: "1.0.0"
+
+val dynamicVersionCode: Int =
+  project.findProperty("versionCode")?.toString()?.toIntOrNull() ?: 1
+
 android {
   namespace = "com.example"
   compileSdk { version = release(37) { minorApiLevel = 0 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.bassaieq.kmpxqv"
+    applicationId = "com.neka.bassaieq"
     minSdk = 28
     targetSdk = 37
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = dynamicVersionCode
+    versionName = dynamicVersionName
+
+    val escapedGeminiKey = resolvedGeminiApiKey.replace("\\", "\\\\").replace("\"", "\\\"")
+    buildConfigField("String", "GEMINI_API_KEY", "\"$escapedGeminiKey\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -76,6 +98,7 @@ secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+  ignoreList.add("GEMINI_API_KEY")
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }

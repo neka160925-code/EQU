@@ -98,6 +98,21 @@ class AudioDspManager {
     private var currentInputGainDb = 0f
     private var currentMbcPostGainDb = 0f
 
+    // Pre-allocated reusable EqBand handles for zero-glitch live slider updates
+    private val reusablePreEqBands = Array(10) { idx ->
+        DynamicsProcessing.EqBand(true, EQ_FREQUENCIES_HZ[idx], 0f)
+    }
+    private val reusablePostEqBands = Array(4) { idx ->
+        val cutoff = when (idx) {
+            0 -> 120f
+            1 -> 2000f
+            2 -> 4000f
+            else -> 8000f
+        }
+        DynamicsProcessing.EqBand(true, cutoff, 0f)
+    }
+    private val scratchCombinedBands = FloatArray(10)
+
     private var lastTarget: DspTargetProfile? = null
     private var currentSessionId: Int = -1
     private var isEnabledFlag: Boolean = true
@@ -233,6 +248,103 @@ class AudioDspManager {
                 _telemetry.value = _telemetry.value.copy(isAttachedToHardware = false)
             }
             _telemetry.value = _telemetry.value.copy(isMomentaryBypassed = bypassed)
+        }
+    }
+
+    /**
+     * Zero-glitch fast path for interactive EQ faders, Sub-Bass / Punch knobs, and Extra Bass drags.
+     * Directly updates only the modified PreEq bands and master input gain on the active
+     * [DynamicsProcessing] instance via [DynamicsProcessing.setPreEqBandAllChannelsTo] and
+     * [DynamicsProcessing.setInputGainAllChannelsTo], avoiding stage rebuilds or audio dropouts.
+     */
+    fun updateLiveBandsFast(target: DspTargetProfile, changedIndices: IntArray) {
+        lastTarget = target
+        transitionJob?.cancel()
+
+        val hwBands = target.hardwareProfile?.baseBandsCsv?.parseBandsCsv()
+        var peakBoost = 0f
+        for (idx in 0 until 10) {
+            val extraBassContribution = when (idx) {
+                0 -> if (target.hardwareProfile?.highPassCut31Hz == true) 0f else target.extraBassDb * 0.90f
+                1 -> target.extraBassDb * 0.75f
+                2 -> target.extraBassDb * 0.35f
+                else -> 0f
+            }
+            val loudnessContribution = when (idx) {
+                0 -> if (target.hardwareProfile?.highPassCut31Hz == true && target.loudnessBoost31HzDb > 0f) {
+                    0f
+                } else {
+                    target.loudnessBoost31HzDb
+                }
+                1 -> target.loudnessBoost62HzDb
+                else -> 0f
+            }
+            val hwGain = if (hwBands != null && idx < hwBands.size) hwBands[idx] else 0f
+            val userGain = if (idx < target.userBandsDb.size) target.userBandsDb[idx] else 0f
+            var raw = hwGain + userGain + extraBassContribution + loudnessContribution
+            if (idx == 0 && target.hardwareProfile?.highPassCut31Hz == true) {
+                raw = raw.coerceAtMost(-3.5f)
+            }
+            val clamped = raw.coerceIn(-12f, 12f)
+            scratchCombinedBands[idx] = clamped
+            if (clamped > peakBoost) peakBoost = clamped
+        }
+
+        val autoPreAmp = -(peakBoost * 0.85f)
+        val hardwarePreAmp = target.hardwareProfile?.basePreAmpDb ?: FACTORY_NEUTRAL_FLAT.inputGainDb
+        val basePreAmpFloor = min(min(autoPreAmp, hardwarePreAmp), target.preAmpOffsetDb)
+        val targetInputGain = (basePreAmpFloor + target.appGainOffsetDb).coerceIn(-16.0f, 4.0f)
+
+        synchronized(lock) {
+            System.arraycopy(scratchCombinedBands, 0, currentBands, 0, 10)
+            currentInputGainDb = targetInputGain
+
+            val dp = dynamicsProcessing
+            if (dp != null) {
+                try {
+                    dp.setInputGainAllChannelsTo(targetInputGain)
+                    for (bandIdx in changedIndices) {
+                        if (bandIdx in 0..9) {
+                            val band = reusablePreEqBands[bandIdx]
+                            band.gain = currentBands[bandIdx]
+                            dp.setPreEqBandAllChannelsTo(bandIdx, band)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "DynamicsProcessing invalidated during fast live update; detaching: ${t.message}")
+                    releaseInternal()
+                    _telemetry.value = _telemetry.value.copy(
+                        isAttachedToHardware = false,
+                        statusMessage = "Sesión de audio reiniciada · esperando reconexión"
+                    )
+                }
+            }
+        }
+
+        _telemetry.value = _telemetry.value.copy(
+            isEnabled = isEnabledFlag,
+            isMomentaryBypassed = isMomentaryBypassFlag,
+            appliedBandsDb = currentBands.toList(),
+            inputGainDb = targetInputGain,
+            activeAppGainOffsetDb = target.appGainOffsetDb,
+            isTransitioning = false
+        )
+    }
+
+    /**
+     * Direct PostEq band gain update across channels without re-initializing DynamicsProcessing.
+     */
+    fun updatePostEqBandFast(bandIndex: Int, gainDb: Float) {
+        if (bandIndex !in 0..3) return
+        synchronized(lock) {
+            val dp = dynamicsProcessing ?: return
+            try {
+                val band = reusablePostEqBands[bandIndex]
+                band.gain = gainDb.coerceIn(-12f, 12f)
+                dp.setPostEqBandAllChannelsTo(bandIndex, band)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed fast PostEq update on band $bandIndex: ${t.message}")
+            }
         }
     }
 

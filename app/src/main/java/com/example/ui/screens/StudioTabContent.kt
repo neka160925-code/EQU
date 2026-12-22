@@ -78,21 +78,25 @@ import com.example.ui.BassAiUiState
 import com.example.ui.components.TenBandEqualizerDeck
 import com.example.ui.components.bassReactiveAccentColor
 import com.example.ui.components.computeBassIntensity
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun StudioTabContent(
     uiState: BassAiUiState,
-    spectrumState: SpectrumMeterState,
+    spectrumFlow: StateFlow<SpectrumMeterState>,
     onToggleDsp: (Boolean) -> Unit,
     onToggleStrictOffline: (Boolean) -> Unit,
     onToggleDynamicLoudness: (Boolean) -> Unit,
     onRefreshBluetooth: () -> Unit,
     onSelectPreset: (Long?) -> Unit,
     onBandChanged: (Int, Float) -> Unit,
+    onBandChangeFinished: () -> Unit,
     onSubBassKnobChanged: (Float) -> Unit,
     onPunchKnobChanged: (Float) -> Unit,
+    onKnobChangeFinished: () -> Unit,
     onMomentaryBypassChanged: (Boolean) -> Unit,
     onExtraBassChanged: (Float) -> Unit,
+    onExtraBassChangeFinished: (Float) -> Unit,
     onRequestAudioPermission: () -> Unit,
     onResetFlat: () -> Unit,
     onOpenSavePresetDialog: () -> Unit,
@@ -110,7 +114,7 @@ fun StudioTabContent(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         // 1. Immersive OLED "Now Playing" Card with Blurred Album Art
-        item {
+        item(key = "studio_now_playing", contentType = "now_playing_card") {
             ImmersiveNowPlayingCard(
                 uiState = uiState,
                 onToggleDsp = onToggleDsp,
@@ -120,13 +124,13 @@ fun StudioTabContent(
 
         // 1b. Notification Listener Permission Banner for automatic MediaSession detection
         if (!uiState.liveState.isNotificationAccessGranted) {
-            item {
+            item(key = "studio_notif_banner", contentType = "permission_banner") {
                 NotificationAccessBannerCard(onOpenSettings = onOpenNotificationSettings)
             }
         }
 
         // 2. Strict Offline & Fletcher-Munson Adaptive Loudness Quick Switches
-        item {
+        item(key = "studio_quick_toggles", contentType = "quick_toggles") {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 StrictOfflineToggleCard(
                     strictOffline = uiState.settings.strictOfflineMode,
@@ -143,7 +147,7 @@ fun StudioTabContent(
         }
 
         // 3. AI Error Banner (Transparent propagation per Firebase AI Logic contract)
-        item {
+        item(key = "studio_ai_error", contentType = "ai_error_banner") {
             AnimatedVisibility(visible = !uiState.liveState.aiErrorMessage.isNullOrBlank()) {
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
@@ -181,7 +185,7 @@ fun StudioTabContent(
         }
 
         // 4. Quick Presets Horizontal Carousel
-        item {
+        item(key = "studio_preset_carousel", contentType = "preset_carousel") {
             QuickPresetCarousel(
                 presets = uiState.presets,
                 selectedManualPresetId = uiState.settings.manualPresetId,
@@ -189,19 +193,22 @@ fun StudioTabContent(
             )
         }
 
-        // 5. Interactive OLED Studio Console (Bezier Curve + Live FFT + Limiter LED + A/B Bypass + Knobs + 10-Band EQ)
-        item {
+        // 5. Interactive OLED Studio Console (Bezier Curve + Isolated Live FFT + Limiter LED + A/B Bypass + Knobs + 10-Band EQ)
+        item(key = "studio_eq_deck", contentType = "eq_console") {
             TenBandEqualizerDeck(
                 userBandsDb = uiState.liveState.currentUserBandsDb,
                 telemetry = uiState.dspTelemetry,
-                spectrumState = spectrumState,
+                spectrumFlow = spectrumFlow,
                 limiterEnabled = uiState.settings.limiterEnabled,
                 extraBassDb = uiState.settings.extraBassDb,
                 onBandChanged = onBandChanged,
+                onBandChangeFinished = onBandChangeFinished,
                 onSubBassKnobChanged = onSubBassKnobChanged,
                 onPunchKnobChanged = onPunchKnobChanged,
+                onKnobChangeFinished = onKnobChangeFinished,
                 onMomentaryBypassChanged = onMomentaryBypassChanged,
                 onExtraBassChanged = onExtraBassChanged,
+                onExtraBassChangeFinished = onExtraBassChangeFinished,
                 onRequestAudioPermission = onRequestAudioPermission,
                 onResetFlat = onResetFlat,
                 onSavePresetClick = onOpenSavePresetDialog
@@ -209,7 +216,7 @@ fun StudioTabContent(
         }
 
         // 6. Hybrid Track Analyzer (Room -> Artist -> Gemini AI -> Offline Keywords)
-        item {
+        item(key = "studio_track_analyzer", contentType = "track_analyzer") {
             HybridTrackAnalyzerCard(
                 titleInput = trackTitleInput,
                 artistInput = trackArtistInput,
@@ -223,7 +230,7 @@ fun StudioTabContent(
             )
         }
 
-        item { Spacer(modifier = Modifier.height(16.dp)) }
+        item(key = "studio_bottom_spacer", contentType = "spacer") { Spacer(modifier = Modifier.height(16.dp)) }
     }
 }
 
@@ -819,7 +826,7 @@ private fun QuickPresetCarousel(
                 .fillMaxWidth()
                 .testTag("quick_presets_carousel")
         ) {
-            item {
+            item(key = "preset_chip_auto_key", contentType = "preset_chip") {
                 val autoSelected = selectedManualPresetId == null
                 FilterChip(
                     selected = autoSelected,
@@ -846,7 +853,11 @@ private fun QuickPresetCarousel(
                 )
             }
 
-            items(presets, key = { it.id }) { preset ->
+            items(
+                items = presets,
+                key = { it.id },
+                contentType = { "preset_chip" }
+            ) { preset ->
                 val isSelected = selectedManualPresetId == preset.id
                 FilterChip(
                     selected = isSelected,

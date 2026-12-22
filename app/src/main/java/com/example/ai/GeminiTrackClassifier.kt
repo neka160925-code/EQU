@@ -16,9 +16,11 @@ import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
@@ -123,7 +125,7 @@ class GeminiTrackClassifier {
         return false
     }
 
-    suspend fun classifyTrack(title: String, artist: String): AiClassificationResult {
+    suspend fun classifyTrack(title: String, artist: String): AiClassificationResult = withContext(Dispatchers.IO) {
         val prompt = buildString {
             append("Clasifica esta pista para ecualización DSP.\n")
             append("Título: ").append(title.trim()).append("\n")
@@ -167,7 +169,7 @@ class GeminiTrackClassifier {
             ?: "Perfil ${category.displayName} seleccionado por IA."
         val confidence = parsed.optDouble("confidence", 0.9).toFloat().coerceIn(0.1f, 1.0f)
 
-        return AiClassificationResult(
+        AiClassificationResult(
             category = category,
             reasonEs = reasonEs,
             confidence = confidence,
