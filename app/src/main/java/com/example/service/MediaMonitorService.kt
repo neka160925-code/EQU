@@ -79,6 +79,8 @@ data class LiveEngineState(
     val currentPreAmpOffsetDb: Float = 0f,
     val isAutoVoiceClearActive: Boolean = false,
     val isCallVoiceClarityActive: Boolean = false,
+    val isMessagingVoiceNoteActive: Boolean = false,
+    val activeVoiceNoteAppName: String = "",
     val isAnalyzingAi: Boolean = false,
     val aiErrorMessage: String? = null,
     val isOnline: Boolean = false,
@@ -174,15 +176,25 @@ object BassAiEngineHub {
     @Volatile
     private var lastTrackContext: TrackMetadataContext? = null
 
+    val MESSAGING_VOICE_NOTE_PACKAGES: Set<String> = setOf(
+        "com.whatsapp",
+        "com.whatsapp.w4b",
+        "org.telegram.messenger",
+        "com.facebook.orca"
+    )
+
     private val VOICE_CLEAR_CURVE_DB: List<Float> =
         listOf(-4.5f, -3.0f, -1.5f, 0.5f, 2.2f, 3.8f, 4.5f, 3.0f, 0.5f, -1.5f)
 
-    // Call vocal intelligibility curve: attenuates <150 Hz rumble and gently lifts 1.5 kHz - 3.5 kHz
+    // Vocal intelligibility curve for calls & voice notes: attenuates <150 Hz rumble and gently lifts 1.5 kHz - 3.5 kHz
     private val CALL_VOICE_CLARITY_CURVE_DB: List<Float> =
         listOf(-8.0f, -6.5f, -4.5f, -1.5f, 0.5f, 2.2f, 4.2f, 3.2f, -1.0f, -3.0f)
 
     private var hardwareProfilesCache: List<HardwareProfileEntity> = emptyList()
     private val openAppSessions = LinkedHashMap<Int, String>() // sessionId -> packageName
+    private val openMessagingSessions = LinkedHashMap<Int, String>() // sessionId -> messaging packageName
+    private val activeMessagingVoiceApps = LinkedHashSet<String>()
+    private var previousConnectedDevice: ConnectedAudioDevice? = null
     private var lastAutoProcessedTrackKey: String? = null
     private val processSessionReceiver = AudioSessionReceiver()
     private var processReceiverRegistered = false
@@ -298,23 +310,42 @@ object BassAiEngineHub {
                 dspManager.setEnabled(settings.dspEnabled)
                 refreshSessionAttachment()
 
-                // Handle live toggling of "📞 Claridad de Voz en Llamadas (Auto)"
-                if (prev.callVoiceClarityEnabled != settings.callVoiceClarityEnabled) {
-                    if (!settings.callVoiceClarityEnabled && _liveState.value.isCallVoiceClarityActive) {
+                val voiceOrCallEnabled = settings.autoVoiceClearModeEnabled || settings.callVoiceClarityEnabled
+
+                // Handle live toggling of vocal clarity during calls
+                if (prev.callVoiceClarityEnabled != settings.callVoiceClarityEnabled ||
+                    prev.autoVoiceClearModeEnabled != settings.autoVoiceClearModeEnabled
+                ) {
+                    if (!voiceOrCallEnabled && _liveState.value.isCallVoiceClarityActive) {
                         restorePreCallMusicProfileIfNeeded(smooth = true)
                         return@collect
-                    } else if (settings.callVoiceClarityEnabled && latestCallState.isInCall && !_liveState.value.isCallVoiceClarityActive) {
+                    } else if (voiceOrCallEnabled && latestCallState.isInCall && !_liveState.value.isCallVoiceClarityActive) {
                         activateCallVoiceClarityMode(latestCallState)
+                        return@collect
+                    }
+                    if (!voiceOrCallEnabled && _liveState.value.isMessagingVoiceNoteActive) {
+                        restoreFromMessagingVoiceNoteIfNeeded(smooth = false, reasonEs = "Claridad Vocal desactivada · Restaurado perfil musical y Bluetooth.")
                         return@collect
                     }
                 }
 
-                // Handle live toggling of "🎙️ Modo Voz Clara Automático"
+                // Handle live toggling of "🎙️ Claridad de Voz Automática" for podcasts/spoken videos
                 if (prev.autoVoiceClearModeEnabled != settings.autoVoiceClearModeEnabled) {
-                    if (!settings.autoVoiceClearModeEnabled && _liveState.value.isAutoVoiceClearActive) {
+                    if (!settings.autoVoiceClearModeEnabled &&
+                        _liveState.value.isAutoVoiceClearActive &&
+                        !_liveState.value.isMessagingVoiceNoteActive
+                    ) {
                         restoreSavedMusicProfileIfNeeded(smooth = true)
                         return@collect
-                    } else if (settings.autoVoiceClearModeEnabled && !_liveState.value.isAutoVoiceClearActive && !_liveState.value.isCallVoiceClarityActive) {
+                    } else if (settings.autoVoiceClearModeEnabled &&
+                        !_liveState.value.isAutoVoiceClearActive &&
+                        !_liveState.value.isCallVoiceClarityActive
+                    ) {
+                        val activeMessagingPkg = synchronized(activeMessagingVoiceApps) { activeMessagingVoiceApps.lastOrNull() }
+                        if (activeMessagingPkg != null) {
+                            activateMessagingVoiceNoteMode(activeMessagingPkg)
+                            return@collect
+                        }
                         val ctx = lastTrackContext
                         if (ctx != null && isSpokenVoiceContent(ctx)) {
                             activateTemporaryVoiceClearMode(ctx)
@@ -346,8 +377,9 @@ object BassAiEngineHub {
         scope.launch {
             callModeMonitor.state.collect { callState ->
                 latestCallState = callState
+                val voiceOrCallEnabled = latestSettings.callVoiceClarityEnabled || latestSettings.autoVoiceClearModeEnabled
                 if (callState.isInCall) {
-                    if (latestSettings.callVoiceClarityEnabled && !_liveState.value.isCallVoiceClarityActive) {
+                    if (voiceOrCallEnabled && !_liveState.value.isCallVoiceClarityActive) {
                         activateCallVoiceClarityMode(callState)
                     }
                 } else {
@@ -387,11 +419,30 @@ object BassAiEngineHub {
 
         scope.launch {
             bluetoothDetector.connectedDevice.collect { device ->
+                val prevDevice = previousConnectedDevice
+                previousConnectedDevice = device
+
+                val isFreshBluetoothConnect = device.isBluetooth && (
+                    prevDevice == null ||
+                        !prevDevice.isBluetooth ||
+                        !prevDevice.deviceName.equals(device.deviceName, ignoreCase = true)
+                    )
+
                 _liveState.value = _liveState.value.copy(
                     connectedDevice = device,
                     isOnline = decisionEngine.isInternetAvailable()
                 )
-                recomputeHardwareAndDsp(smooth = true)
+
+                if (isFreshBluetoothConnect) {
+                    Log.d(TAG, "Bluetooth headphones connected (${device.deviceName}) -> 300ms anti-clipping fade-in ramp")
+                    recomputeHardwareAndDsp(
+                        smooth = true,
+                        transitionDurationMs = AudioDspManager.BLUETOOTH_FADE_IN_MS,
+                        fadeInFromMuted = true
+                    )
+                } else {
+                    recomputeHardwareAndDsp(smooth = true)
+                }
             }
         }
     }
@@ -419,11 +470,20 @@ object BassAiEngineHub {
     fun onAudioSessionOpened(context: Context, packageName: String, sessionId: Int) {
         ensureInitialized(context)
         scope.launch {
+            if (packageName in MESSAGING_VOICE_NOTE_PACKAGES) {
+                synchronized(openMessagingSessions) {
+                    openMessagingSessions[sessionId] = packageName
+                }
+                onMessagingVoiceNoteStateChanged(packageName, isPlaying = true)
+                return@launch
+            }
             val monitored = latestSettings.monitoredPackages
             if (packageName !in monitored) return@launch
             synchronized(openAppSessions) {
                 openAppSessions[sessionId] = packageName
             }
+            // Returning to a monitored music app (Spotify/YouTube) restores the musical profile immediately
+            clearMessagingVoiceNoteOnMusicResume(packageName)
             refreshSessionAttachment()
         }
     }
@@ -431,10 +491,64 @@ object BassAiEngineHub {
     fun onAudioSessionClosed(context: Context, packageName: String, sessionId: Int) {
         ensureInitialized(context)
         scope.launch {
+            if (packageName in MESSAGING_VOICE_NOTE_PACKAGES) {
+                val stillHasSessionForPkg = synchronized(openMessagingSessions) {
+                    openMessagingSessions.remove(sessionId)
+                    openMessagingSessions.values.any { it == packageName }
+                }
+                if (!stillHasSessionForPkg) {
+                    onMessagingVoiceNoteStateChanged(packageName, isPlaying = false)
+                }
+                return@launch
+            }
             synchronized(openAppSessions) {
                 openAppSessions.remove(sessionId)
             }
             refreshSessionAttachment()
+        }
+    }
+
+    fun onMessagingVoiceNoteStateChanged(packageName: String, isPlaying: Boolean) {
+        if (packageName !in MESSAGING_VOICE_NOTE_PACKAGES) return
+        val voiceEnabled = latestSettings.autoVoiceClearModeEnabled || latestSettings.callVoiceClarityEnabled
+
+        if (isPlaying) {
+            synchronized(activeMessagingVoiceApps) {
+                activeMessagingVoiceApps.add(packageName)
+            }
+            if (!voiceEnabled || _liveState.value.isCallVoiceClarityActive) return
+            activateMessagingVoiceNoteMode(packageName)
+        } else {
+            val remainingPkg = synchronized(activeMessagingVoiceApps) {
+                activeMessagingVoiceApps.remove(packageName)
+                activeMessagingVoiceApps.lastOrNull()
+            }
+            if (_liveState.value.isCallVoiceClarityActive) return
+            if (remainingPkg != null && voiceEnabled) {
+                activateMessagingVoiceNoteMode(remainingPkg)
+            } else if (_liveState.value.isMessagingVoiceNoteActive) {
+                restoreFromMessagingVoiceNoteIfNeeded(
+                    smooth = false,
+                    reasonEs = "Nota de voz de ${friendlyAppLabel(packageName)} finalizada · Perfil musical y Bluetooth restaurado al instante."
+                )
+            }
+        }
+    }
+
+    private fun clearMessagingVoiceNoteOnMusicResume(musicPackageName: String?) {
+        if (musicPackageName != null && musicPackageName in MESSAGING_VOICE_NOTE_PACKAGES) return
+        synchronized(activeMessagingVoiceApps) {
+            activeMessagingVoiceApps.clear()
+        }
+        synchronized(openMessagingSessions) {
+            openMessagingSessions.clear()
+        }
+        if (_liveState.value.isMessagingVoiceNoteActive && !_liveState.value.isCallVoiceClarityActive) {
+            val appLabel = musicPackageName?.let { friendlyAppLabel(it) } ?: "música"
+            restoreFromMessagingVoiceNoteIfNeeded(
+                smooth = false,
+                reasonEs = "Reproduciendo en $appLabel · Restaurado al instante tu perfil musical y Bluetooth."
+            )
         }
     }
 
@@ -527,11 +641,17 @@ object BassAiEngineHub {
                 return@launch
             }
 
-            // Returning from temporary Clear Voice Mode back to music -> clear voice override & restore Bluetooth profile
-            val returningFromVoice = _liveState.value.isAutoVoiceClearActive
+            // Returning from temporary Clear Voice Mode or Voice Note back to music -> clear override & restore Bluetooth profile
+            val returningFromVoice = _liveState.value.isAutoVoiceClearActive || _liveState.value.isMessagingVoiceNoteActive
             if (returningFromVoice) {
+                synchronized(activeMessagingVoiceApps) { activeMessagingVoiceApps.clear() }
+                synchronized(openMessagingSessions) { openMessagingSessions.clear() }
                 savedMusicSnapshot = null
-                _liveState.value = _liveState.value.copy(isAutoVoiceClearActive = false)
+                _liveState.value = _liveState.value.copy(
+                    isAutoVoiceClearActive = false,
+                    isMessagingVoiceNoteActive = false,
+                    activeVoiceNoteAppName = ""
+                )
             }
 
             val decision = decisionEngine.resolveTrackProfile(
@@ -546,7 +666,7 @@ object BassAiEngineHub {
 
             _liveState.value = _liveState.value.copy(
                 decisionSource = decision.source,
-                activeProfileLabel = if (aiDetectedVoice) "🎙️ Voz Clara (Auto)" else decision.appliedLabel,
+                activeProfileLabel = if (aiDetectedVoice) "🎙️ Claridad Vocal (Auto)" else decision.appliedLabel,
                 activeCategory = decision.category,
                 decisionReason = if (returningFromVoice && !aiDetectedVoice) {
                     "Música detectada · Restaurado tu perfil Bluetooth asignado (${decision.appliedLabel})."
@@ -556,6 +676,8 @@ object BassAiEngineHub {
                 currentUserBandsDb = appliedBands,
                 currentPreAmpOffsetDb = if (aiDetectedVoice) -2.5f else decision.preAmpOffsetDb,
                 isAutoVoiceClearActive = aiDetectedVoice,
+                isMessagingVoiceNoteActive = false,
+                activeVoiceNoteAppName = "",
                 isAnalyzingAi = false,
                 aiErrorMessage = decision.aiErrorMessage,
                 isOnline = decisionEngine.isInternetAvailable()
@@ -567,7 +689,7 @@ object BassAiEngineHub {
 
     private fun activateTemporaryVoiceClearMode(ctx: TrackMetadataContext) {
         val current = _liveState.value
-        if (!current.isAutoVoiceClearActive) {
+        if (!current.isAutoVoiceClearActive && !current.isMessagingVoiceNoteActive) {
             savedMusicSnapshot = MusicProfileSnapshot(
                 userBandsDb = current.currentUserBandsDb,
                 preAmpOffsetDb = current.currentPreAmpOffsetDb,
@@ -579,16 +701,71 @@ object BassAiEngineHub {
         }
         _liveState.value = current.copy(
             decisionSource = DecisionSource.KEYWORD_OFFLINE,
-            activeProfileLabel = "🎙️ Voz Clara (Auto)",
+            activeProfileLabel = "🎙️ Claridad Vocal (Podcast)",
             activeCategory = EqCategory.VOCAL_CLEAR,
             decisionReason = "Podcast o video hablado detectado (${ctx.title}) · Volverá a tu perfil Bluetooth al sonar música.",
             currentUserBandsDb = VOICE_CLEAR_CURVE_DB,
             currentPreAmpOffsetDb = -2.5f,
             isAutoVoiceClearActive = true,
+            isMessagingVoiceNoteActive = false,
+            activeVoiceNoteAppName = "",
             isAnalyzingAi = false,
             aiErrorMessage = null
         )
         recomputeHardwareAndDsp(smooth = true)
+    }
+
+    private fun activateMessagingVoiceNoteMode(packageName: String) {
+        val current = _liveState.value
+        val appLabel = friendlyAppLabel(packageName)
+        if (!current.isAutoVoiceClearActive && !current.isMessagingVoiceNoteActive) {
+            savedMusicSnapshot = MusicProfileSnapshot(
+                userBandsDb = current.currentUserBandsDb,
+                preAmpOffsetDb = current.currentPreAmpOffsetDb,
+                activeProfileLabel = current.activeProfileLabel,
+                decisionSource = current.decisionSource,
+                activeCategory = current.activeCategory,
+                decisionReason = current.decisionReason
+            )
+        }
+        _liveState.value = current.copy(
+            activeProfileLabel = "🎙️ Nota de Voz ($appLabel)",
+            activeCategory = EqCategory.VOCAL_CLEAR,
+            decisionReason = "Audio de $appLabel detectado · Graves <150 Hz recortados y voz 1.5–3.5 kHz nítida. Restaurará tu música al terminar.",
+            currentUserBandsDb = CALL_VOICE_CLARITY_CURVE_DB,
+            currentPreAmpOffsetDb = -3.5f,
+            isAutoVoiceClearActive = true,
+            isMessagingVoiceNoteActive = true,
+            activeVoiceNoteAppName = appLabel,
+            isAnalyzingAi = false,
+            aiErrorMessage = null
+        )
+        recomputeHardwareAndDsp(smooth = false)
+    }
+
+    private fun restoreFromMessagingVoiceNoteIfNeeded(smooth: Boolean, reasonEs: String) {
+        val snapshot = savedMusicSnapshot
+        savedMusicSnapshot = null
+        if (snapshot != null) {
+            _liveState.value = _liveState.value.copy(
+                currentUserBandsDb = snapshot.userBandsDb,
+                currentPreAmpOffsetDb = snapshot.preAmpOffsetDb,
+                activeProfileLabel = snapshot.activeProfileLabel,
+                decisionSource = snapshot.decisionSource,
+                activeCategory = snapshot.activeCategory,
+                decisionReason = reasonEs,
+                isAutoVoiceClearActive = false,
+                isMessagingVoiceNoteActive = false,
+                activeVoiceNoteAppName = ""
+            )
+        } else {
+            _liveState.value = _liveState.value.copy(
+                isAutoVoiceClearActive = false,
+                isMessagingVoiceNoteActive = false,
+                activeVoiceNoteAppName = ""
+            )
+        }
+        recomputeHardwareAndDsp(smooth = smooth)
     }
 
     private fun restoreSavedMusicProfileIfNeeded(smooth: Boolean) {
@@ -601,11 +778,17 @@ object BassAiEngineHub {
                 activeProfileLabel = snapshot.activeProfileLabel,
                 decisionSource = snapshot.decisionSource,
                 activeCategory = snapshot.activeCategory,
-                decisionReason = "Modo Voz Clara desactivado · Restaurado perfil Bluetooth de música.",
-                isAutoVoiceClearActive = false
+                decisionReason = "Claridad Vocal desactivada · Restaurado perfil Bluetooth de música.",
+                isAutoVoiceClearActive = false,
+                isMessagingVoiceNoteActive = false,
+                activeVoiceNoteAppName = ""
             )
         } else {
-            _liveState.value = _liveState.value.copy(isAutoVoiceClearActive = false)
+            _liveState.value = _liveState.value.copy(
+                isAutoVoiceClearActive = false,
+                isMessagingVoiceNoteActive = false,
+                activeVoiceNoteAppName = ""
+            )
         }
         recomputeHardwareAndDsp(smooth = smooth)
     }
@@ -630,6 +813,8 @@ object BassAiEngineHub {
             currentUserBandsDb = CALL_VOICE_CLARITY_CURVE_DB,
             currentPreAmpOffsetDb = -3.5f,
             isCallVoiceClarityActive = true,
+            isMessagingVoiceNoteActive = false,
+            activeVoiceNoteAppName = "",
             isAnalyzingAi = false,
             aiErrorMessage = null
         )
@@ -647,10 +832,17 @@ object BassAiEngineHub {
                 decisionSource = snapshot.decisionSource,
                 activeCategory = snapshot.activeCategory,
                 decisionReason = "Llamada finalizada · Restaurado tu perfil musical/Bluetooth (${snapshot.activeProfileLabel}).",
-                isCallVoiceClarityActive = false
+                isCallVoiceClarityActive = false,
+                isAutoVoiceClearActive = false,
+                isMessagingVoiceNoteActive = false,
+                activeVoiceNoteAppName = ""
             )
         } else {
-            _liveState.value = _liveState.value.copy(isCallVoiceClarityActive = false)
+            _liveState.value = _liveState.value.copy(
+                isCallVoiceClarityActive = false,
+                isMessagingVoiceNoteActive = false,
+                activeVoiceNoteAppName = ""
+            )
         }
         recomputeHardwareAndDsp(smooth = smooth)
     }
@@ -874,8 +1066,9 @@ object BassAiEngineHub {
         visualizerEngine.onPermissionChanged(_liveState.value.activeAudioSessionId)
     }
 
-    fun notifyPlaybackResumed() {
+    fun notifyPlaybackResumed(resumedPackageName: String? = null) {
         scope.launch {
+            clearMessagingVoiceNoteOnMusicResume(resumedPackageName)
             ensureSessionContinuityOnPlaybackChange()
         }
     }
@@ -1024,9 +1217,11 @@ object BassAiEngineHub {
         state: LiveEngineState,
         hwProfile: HardwareProfileEntity?
     ): DspTargetProfile {
-        val isVoiceOverride = state.isAutoVoiceClearActive || state.isCallVoiceClarityActive
-        // During temporary Auto Voice Clear or active Call Voice Clarity Mode, bypass heavy bass hardware curves & Extra Bass
-        // so spoken vocals stay ultra-crisp, returning cleanly to the assigned Bluetooth profile when music resumes or call ends.
+        val isVoiceOverride = state.isAutoVoiceClearActive ||
+            state.isCallVoiceClarityActive ||
+            state.isMessagingVoiceNoteActive
+        // During Auto Voice Clear, Messaging Voice Notes, or Calls, bypass heavy bass hardware curves & Extra Bass
+        // so spoken vocals stay ultra-crisp, returning cleanly to the assigned Bluetooth profile when done.
         val effectiveHwProfile = if (isVoiceOverride) {
             hardwareProfilesCache.firstOrNull { it.id == HardwareProfileIds.NEUTRAL_CUSTOM }
         } else {
@@ -1034,7 +1229,11 @@ object BassAiEngineHub {
         }
         val loudness31 = if (latestSettings.dynamicLoudnessEnabled && !isVoiceOverride) latestLoudness.boost31HzDb else 0f
         val loudness62 = if (latestSettings.dynamicLoudnessEnabled && !isVoiceOverride) latestLoudness.boost62HzDb else 0f
-        val appGainOffset = if (state.isCallVoiceClarityActive) 0f else resolveActiveAppGainOffsetDb(state)
+        val appGainOffset = if (state.isCallVoiceClarityActive || state.isMessagingVoiceNoteActive) {
+            0f
+        } else {
+            resolveActiveAppGainOffsetDb(state)
+        }
         val headphoneProfile = isHeadphoneHardwareProfile(hwProfile, state.connectedDevice)
         val effectiveExtraBass = if (isVoiceOverride) 0f else (liveExtraBassOverrideDb ?: latestSettings.extraBassDb)
         val effectiveStereoWidth = if (isVoiceOverride) {
@@ -1050,7 +1249,9 @@ object BassAiEngineHub {
             preAmpOffsetDb = state.currentPreAmpOffsetDb,
             mbcEnabled = latestSettings.mbcEnabled && !isVoiceOverride,
             limiterEnabled = latestSettings.limiterEnabled,
-            subsonicFilter25HzEnabled = latestSettings.subsonicFilter25HzEnabled || state.isCallVoiceClarityActive,
+            subsonicFilter25HzEnabled = latestSettings.subsonicFilter25HzEnabled ||
+                state.isCallVoiceClarityActive ||
+                state.isMessagingVoiceNoteActive,
             smartStereoEnabled = latestSettings.smartStereoEnabled && !isVoiceOverride,
             stereoWidthAmount = effectiveStereoWidth,
             isHeadphoneProfile = headphoneProfile,
@@ -1070,7 +1271,11 @@ object BassAiEngineHub {
         )
     }
 
-    private fun recomputeHardwareAndDsp(smooth: Boolean) {
+    private fun recomputeHardwareAndDsp(
+        smooth: Boolean,
+        transitionDurationMs: Long = AudioDspManager.DEFAULT_TRANSITION_MS,
+        fadeInFromMuted: Boolean = false
+    ) {
         val state = _liveState.value
         val hwProfile = resolveActiveHardwareProfile(state)
 
@@ -1080,7 +1285,9 @@ object BassAiEngineHub {
 
         dspManager.applyProfile(
             target = buildDspTargetProfile(_liveState.value, hwProfile),
-            smoothTransition = smooth
+            smoothTransition = smooth,
+            transitionDurationMs = transitionDurationMs,
+            fadeInFromMuted = fadeInFromMuted
         )
         BassAiTileService.requestTileUpdate(appContext)
         BassAiAppWidgetProvider.requestWidgetUpdate(appContext)
@@ -1093,6 +1300,10 @@ object BassAiEngineHub {
         "com.aspiro.tidal" -> "TIDAL"
         "com.apple.android.music" -> "Apple Music"
         "deezer.android.app" -> "Deezer"
+        "com.whatsapp" -> "WhatsApp"
+        "com.whatsapp.w4b" -> "WhatsApp Business"
+        "org.telegram.messenger" -> "Telegram"
+        "com.facebook.orca" -> "Messenger"
         else -> packageName.substringAfterLast('.').replaceFirstChar { it.uppercase() }
     }
 }
@@ -1154,7 +1365,8 @@ class MediaMonitorService : NotificationListenerService() {
         if (sbn == null) return
         val pkg = sbn.packageName ?: return
         val monitored = BassAiEngineHub.latestSettings.monitoredPackages
-        if (pkg !in monitored) return
+        val isMessagingVoiceApp = pkg in BassAiEngineHub.MESSAGING_VOICE_NOTE_PACKAGES
+        if (pkg !in monitored && !isMessagingVoiceApp) return
 
         val notification = sbn.notification ?: return
         val extras = notification.extras ?: return
@@ -1165,6 +1377,9 @@ class MediaMonitorService : NotificationListenerService() {
 
         // Refresh MediaSessionManager controllers first (most accurate source)
         refreshActiveMediaSessions()
+
+        // Messaging apps only control voice-note vocal clarity; never overwrite Spotify/YouTube track metadata
+        if (isMessagingVoiceApp) return
 
         // Secondary fallback directly from notification extras if controller hasn't published yet
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
@@ -1232,13 +1447,19 @@ class MediaMonitorService : NotificationListenerService() {
 
     private fun syncMediaControllers(controllers: List<MediaController>) {
         val monitored = BassAiEngineHub.latestSettings.monitoredPackages
-        val filtered = controllers.filter { it.packageName in monitored }
+        val messagingPackages = BassAiEngineHub.MESSAGING_VOICE_NOTE_PACKAGES
+        val filtered = controllers.filter {
+            it.packageName in monitored || it.packageName in messagingPackages
+        }
         val activeKeys = filtered.map { controllerKey(it) }.toSet()
 
         // Remove stale controllers
         val staleKeys = activeControllers.keys.filter { it !in activeKeys }
         staleKeys.forEach { key ->
             activeControllers.remove(key)?.let { (controller, cb) ->
+                if (controller.packageName in messagingPackages) {
+                    BassAiEngineHub.onMessagingVoiceNoteStateChanged(controller.packageName, isPlaying = false)
+                }
                 try {
                     controller.unregisterCallback(cb)
                 } catch (_: Exception) {
@@ -1246,18 +1467,25 @@ class MediaMonitorService : NotificationListenerService() {
             }
         }
 
-        // Register callbacks for new controllers & inspect playing metadata immediately
+        // Register callbacks for new controllers & inspect playing state immediately
         filtered.forEach { controller ->
             val key = controllerKey(controller)
+            val isMessagingApp = controller.packageName in messagingPackages
             if (!activeControllers.containsKey(key)) {
                 val callback = object : MediaController.Callback() {
                     override fun onMetadataChanged(metadata: MediaMetadata?) {
-                        extractAndEmitMetadata(controller.packageName, metadata, controller.playbackState)
+                        if (!isMessagingApp) {
+                            extractAndEmitMetadata(controller.packageName, metadata, controller.playbackState)
+                        }
                     }
 
                     override fun onPlaybackStateChanged(state: PlaybackState?) {
-                        if (state?.state == PlaybackState.STATE_PLAYING) {
-                            BassAiEngineHub.notifyPlaybackResumed()
+                        if (isMessagingApp) {
+                            val playing = state?.state == PlaybackState.STATE_PLAYING ||
+                                state?.state == PlaybackState.STATE_BUFFERING
+                            BassAiEngineHub.onMessagingVoiceNoteStateChanged(controller.packageName, isPlaying = playing)
+                        } else if (state?.state == PlaybackState.STATE_PLAYING) {
+                            BassAiEngineHub.notifyPlaybackResumed(controller.packageName)
                             extractAndEmitMetadata(controller.packageName, controller.metadata, state)
                         }
                     }
@@ -1270,9 +1498,16 @@ class MediaMonitorService : NotificationListenerService() {
                 }
             }
 
-            // Immediately process currently playing session (or first valid metadata if none is actively playing)
+            // Immediately process currently playing session
             val pbState = controller.playbackState
-            if (pbState?.state == PlaybackState.STATE_PLAYING || pbState == null) {
+            if (isMessagingApp) {
+                val playing = pbState?.state == PlaybackState.STATE_PLAYING ||
+                    pbState?.state == PlaybackState.STATE_BUFFERING
+                BassAiEngineHub.onMessagingVoiceNoteStateChanged(controller.packageName, isPlaying = playing)
+            } else if (pbState?.state == PlaybackState.STATE_PLAYING || pbState == null) {
+                if (pbState?.state == PlaybackState.STATE_PLAYING) {
+                    BassAiEngineHub.notifyPlaybackResumed(controller.packageName)
+                }
                 extractAndEmitMetadata(controller.packageName, controller.metadata, pbState)
             }
         }

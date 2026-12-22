@@ -463,8 +463,8 @@ fun SettingsTabContent(
                     testTag = "settings_mbc_switch"
                 )
                 SettingToggleRow(
-                    title = "Limitador Maestro (-1.0 dB · 10:1)",
-                    subtitle = "Evita saturación y recorte digital al final de la cadena",
+                    title = "Limitador Maestro Anti-Clipping (-2.0 dB · 4:1)",
+                    subtitle = "Auto-Headroom exacto (-máx. banda) · Ataque 5 ms / Relajación 60 ms · Fade-in suave de 300 ms al conectar audífonos Bluetooth",
                     checked = uiState.settings.limiterEnabled,
                     onCheckedChange = onToggleLimiter,
                     testTag = "settings_limiter_switch"
@@ -488,15 +488,15 @@ fun SettingsTabContent(
                     testTag = "settings_loudness_switch"
                 )
                 SettingToggleRow(
-                    title = "🎙️ Modo Voz Clara Automático",
-                    subtitle = "Detecta podcasts y videos hablados vía MediaSession y vuelve a tu perfil Bluetooth con música",
+                    title = "🎙️ Claridad de Voz Automática",
+                    subtitle = "Activa voz nítida (<150 Hz recortados · 1.5–3.5 kHz realzados) en notas de voz (WhatsApp, Telegram, Messenger), llamadas y podcasts, restaurando tu música y perfil Bluetooth al instante",
                     checked = uiState.settings.autoVoiceClearModeEnabled,
                     onCheckedChange = onToggleAutoVoiceClear,
                     testTag = "settings_auto_voice_clear_switch"
                 )
                 SettingToggleRow(
                     title = "📞 Claridad de Voz en Llamadas (Auto)",
-                    subtitle = "En llamadas/VoIP atenúa graves <150 Hz y realza 1.5–3.5 kHz; al colgar restaura automáticamente tu música",
+                    subtitle = "En llamadas telefónicas/VoIP atenúa graves <150 Hz y realza 1.5–3.5 kHz; al colgar restaura automáticamente tu música",
                     checked = uiState.settings.callVoiceClarityEnabled,
                     onCheckedChange = onToggleCallVoiceClarity,
                     testTag = "settings_call_voice_clarity_switch"

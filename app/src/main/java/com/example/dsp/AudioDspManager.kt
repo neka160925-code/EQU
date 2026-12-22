@@ -83,8 +83,8 @@ data class DspTelemetry(
     val mbcLowRatio: Float = 3.2f,
     val subsonicFilter25HzActive: Boolean = true,
     val highPassSubsonicActive: Boolean = false,
-    val limiterThresholdDb: Float = -1.0f,
-    val limiterRatio: Float = 10.0f,
+    val limiterThresholdDb: Float = AudioDspManager.LIMITER_THRESHOLD_DB,
+    val limiterRatio: Float = AudioDspManager.LIMITER_RATIO,
     val loudnessBoostDb: Float = 0f,
     val volumePercent: Int = 50,
     val reconnectionsCount: Int = 0,
@@ -297,10 +297,11 @@ class AudioDspManager {
             if (clamped > peakBoost) peakBoost = clamped
         }
 
-        val autoPreAmp = -(peakBoost * 0.85f)
+        // Exact Auto-Headroom: compensate -maxPositiveBandGain to prevent clipping completely
+        val autoPreAmp = -peakBoost
         val hardwarePreAmp = target.hardwareProfile?.basePreAmpDb ?: FACTORY_NEUTRAL_FLAT.inputGainDb
         val basePreAmpFloor = min(min(autoPreAmp, hardwarePreAmp), target.preAmpOffsetDb)
-        val targetInputGain = (basePreAmpFloor + target.appGainOffsetDb).coerceIn(-16.0f, 4.0f)
+        val targetInputGain = (basePreAmpFloor + target.appGainOffsetDb).coerceIn(-18.0f, 4.0f)
 
         synchronized(lock) {
             System.arraycopy(scratchCombinedBands, 0, currentBands, 0, 10)
@@ -430,8 +431,17 @@ class AudioDspManager {
     /**
      * Combines hardware base curve + user/AI EQ curve + Extra Bass + dynamic loudness +
      * per-app Spotify/YouTube gain compensation + Smart Stereo multi-channel shaping.
+     *
+     * When [fadeInFromMuted] is true (e.g., on Bluetooth headphone connection), performs a clean
+     * [transitionDurationMs] (300 ms) fade-in ramp from attenuated neutral gain up to the exact
+     * Auto-Headroom (`-maxPositiveBandGain`) with the anti-clipping Limiter engaged from frame 0.
      */
-    fun applyProfile(target: DspTargetProfile, smoothTransition: Boolean) {
+    fun applyProfile(
+        target: DspTargetProfile,
+        smoothTransition: Boolean,
+        transitionDurationMs: Long = DEFAULT_TRANSITION_MS,
+        fadeInFromMuted: Boolean = false
+    ) {
         lastTarget = target
 
         val hwBands = target.hardwareProfile?.baseBandsCsv?.parseBandsCsv() ?: List(10) { 0f }
@@ -462,14 +472,14 @@ class AudioDspManager {
             raw.coerceIn(-12f, 12f)
         }
 
-        // Compute anti-clipping pre-amp floor (hardware pre-amp, preset pre-amp, or dynamic auto-headroom)
-        // plus per-app Spotify/YouTube level compensation without double-attenuating.
-        val peakBoost = combinedBands.maxOrNull()?.coerceAtLeast(0f) ?: 0f
-        val autoPreAmp = -(peakBoost * 0.85f)
+        // Exact Auto-Headroom anti-clipping Pre-Amp: equals -maxPositiveBandGain (e.g., +7.5 dB -> -7.5 dB)
+        // combined with hardware pre-amp floor and per-app level offset.
+        val maxPositiveBandGain = combinedBands.maxOrNull()?.coerceAtLeast(0f) ?: 0f
+        val autoPreAmp = -maxPositiveBandGain
         val hardwarePreAmp = target.hardwareProfile?.basePreAmpDb ?: FACTORY_NEUTRAL_FLAT.inputGainDb
         val basePreAmpFloor = min(min(autoPreAmp, hardwarePreAmp), target.preAmpOffsetDb)
         val targetInputGain = (basePreAmpFloor + target.appGainOffsetDb)
-            .coerceIn(-16.0f, 4.0f)
+            .coerceIn(-18.0f, 4.0f)
 
         val mbcActive = target.mbcEnabled && (target.hardwareProfile?.mbcLowFreqActive ?: true)
         val mbcThreshold = target.hardwareProfile?.mbcThresholdDb ?: -16.0f
@@ -516,8 +526,8 @@ class AudioDspManager {
                 mbcLowRatio = mbcRatio,
                 subsonicFilter25HzActive = target.subsonicFilter25HzEnabled,
                 highPassSubsonicActive = target.hardwareProfile?.highPassCut31Hz == true,
-                limiterThresholdDb = -1.0f,
-                limiterRatio = 10.0f,
+                limiterThresholdDb = LIMITER_THRESHOLD_DB,
+                limiterRatio = LIMITER_RATIO,
                 loudnessBoostDb = effectiveLoudnessDisplay,
                 volumePercent = target.volumePercent,
                 isTransitioning = false
@@ -525,14 +535,36 @@ class AudioDspManager {
             return
         }
 
-        val startBands = currentBands.copyOf()
-        val startInputGain = currentInputGainDb
-        val startMbcGain = currentMbcPostGainDb
+        val startBands = if (fadeInFromMuted) FloatArray(10) { 0f } else currentBands.copyOf()
+        val startInputGain = if (fadeInFromMuted) {
+            (targetInputGain - 12.0f).coerceAtLeast(-24.0f)
+        } else {
+            currentInputGainDb
+        }
+        val startMbcGain = if (fadeInFromMuted) 0f else currentMbcPostGainDb
+
+        val safeDurationMs = transitionDurationMs.coerceIn(120L, 1_500L)
+        val stepDelayMs = if (safeDurationMs <= 400L) 20L else 40L
+        val steps = (safeDurationMs / stepDelayMs).toInt().coerceAtLeast(6)
 
         transitionJob = scope.launch {
-            val steps = 25
-            val stepDelayMs = 40L // 25 * 40ms = 1000ms smooth transition
             _telemetry.value = _telemetry.value.copy(isTransitioning = true)
+
+            if (fadeInFromMuted) {
+                // Engage safe attenuated input gain + limiter immediately before ramping up
+                pushParametersToHardware(
+                    bands = startBands,
+                    inputGainDb = startInputGain,
+                    subsonicFilter25HzEnabled = target.subsonicFilter25HzEnabled,
+                    mbcEnabled = mbcActive,
+                    mbcThresholdDb = mbcThreshold,
+                    mbcRatio = mbcRatio,
+                    mbcLowPostGainDb = startMbcGain,
+                    limiterEnabled = target.limiterEnabled,
+                    smartStereoActive = smartStereoActive,
+                    stereoWidthAmount = clampedStereoWidth
+                )
+            }
 
             for (step in 1..steps) {
                 if (!isActive) break
@@ -576,8 +608,8 @@ class AudioDspManager {
                     mbcLowRatio = mbcRatio,
                     subsonicFilter25HzActive = target.subsonicFilter25HzEnabled,
                     highPassSubsonicActive = target.hardwareProfile?.highPassCut31Hz == true,
-                    limiterThresholdDb = -1.0f,
-                    limiterRatio = 10.0f,
+                    limiterThresholdDb = LIMITER_THRESHOLD_DB,
+                    limiterRatio = LIMITER_RATIO,
                     loudnessBoostDb = effectiveLoudnessDisplay,
                     volumePercent = target.volumePercent,
                     isTransitioning = step < steps
@@ -650,14 +682,14 @@ class AudioDspManager {
         builder.setPostEqByChannelIndex(1, flatPostEq)
 
         val limiter = DynamicsProcessing.Limiter(
-            true,   // inUse
-            true,   // enabled
-            0,      // linkGroup 0 links L/R limiter gain reduction to preserve stereo image
-            1.0f,   // attackTime ms
-            60.0f,  // releaseTime ms
-            10.0f,  // ratio
-            -1.0f,  // threshold dB
-            0.0f    // postGain dB
+            true,                // inUse
+            true,                // enabled
+            0,                   // linkGroup 0 links L/R limiter gain reduction to preserve stereo image
+            LIMITER_ATTACK_MS,   // attackTime 5.0 ms
+            LIMITER_RELEASE_MS,  // releaseTime 60.0 ms
+            LIMITER_RATIO,       // ratio 4:1
+            LIMITER_THRESHOLD_DB,// threshold -2.0 dB
+            0.0f                 // postGain dB
         )
         builder.setLimiterByChannelIndex(0, limiter)
         builder.setLimiterByChannelIndex(1, limiter)
@@ -770,10 +802,10 @@ class AudioDspManager {
                     true,
                     limiterEnabled,
                     0,
-                    1.0f,
-                    60.0f,
-                    10.0f,
-                    -1.0f,
+                    LIMITER_ATTACK_MS,
+                    LIMITER_RELEASE_MS,
+                    LIMITER_RATIO,
+                    LIMITER_THRESHOLD_DB,
                     0.0f
                 )
                 dp.setLimiterByChannelIndex(0, limiter)
@@ -817,6 +849,12 @@ class AudioDspManager {
     companion object {
         const val SUBSONIC_CUTOFF_HZ: Float = 25f
         const val SUBSONIC_CUT_GAIN_DB: Float = -12.0f
+        const val LIMITER_THRESHOLD_DB: Float = -2.0f
+        const val LIMITER_RATIO: Float = 4.0f
+        const val LIMITER_ATTACK_MS: Float = 5.0f
+        const val LIMITER_RELEASE_MS: Float = 60.0f
+        const val DEFAULT_TRANSITION_MS: Long = 1_000L
+        const val BLUETOOTH_FADE_IN_MS: Long = 300L
 
         val FACTORY_LIBERTY_4_NC = FactoryHardwareProfile(
             id = HardwareProfileIds.SOUNDCORE_LIBERTY_4_NC,

@@ -183,6 +183,8 @@ fun StudioTabContent(
                 AutoVoiceClearToggleCard(
                     enabled = uiState.settings.autoVoiceClearModeEnabled,
                     isVoiceOverrideActive = uiState.liveState.isAutoVoiceClearActive,
+                    isMessagingVoiceNoteActive = uiState.liveState.isMessagingVoiceNoteActive,
+                    activeVoiceNoteAppName = uiState.liveState.activeVoiceNoteAppName,
                     assignedBluetoothProfileName = uiState.liveState.activeHardwareProfile?.name ?: "Perfil Bluetooth",
                     onToggle = onToggleAutoVoiceClear
                 )
@@ -1111,10 +1113,13 @@ private fun AdaptiveLoudnessToggleCard(
 private fun AutoVoiceClearToggleCard(
     enabled: Boolean,
     isVoiceOverrideActive: Boolean,
+    isMessagingVoiceNoteActive: Boolean,
+    activeVoiceNoteAppName: String,
     assignedBluetoothProfileName: String,
     onToggle: (Boolean) -> Unit
 ) {
-    val activeAccent = if (isVoiceOverrideActive) {
+    val activeOverride = isVoiceOverrideActive || isMessagingVoiceNoteActive
+    val activeAccent = if (activeOverride) {
         MaterialTheme.colorScheme.primary
     } else {
         MaterialTheme.colorScheme.secondary
@@ -1122,7 +1127,7 @@ private fun AutoVoiceClearToggleCard(
 
     Surface(
         color = when {
-            isVoiceOverrideActive -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.50f)
+            activeOverride -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.50f)
             enabled -> MaterialTheme.colorScheme.surfaceContainerLow
             else -> MaterialTheme.colorScheme.surface
         },
@@ -1132,7 +1137,7 @@ private fun AutoVoiceClearToggleCard(
             .border(
                 1.dp,
                 when {
-                    isVoiceOverrideActive -> MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+                    activeOverride -> MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
                     enabled -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
                     else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
                 },
@@ -1156,21 +1161,23 @@ private fun AutoVoiceClearToggleCard(
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "🎙️ Modo Voz Clara Automático",
+                    text = "🎙️ Claridad de Voz Automática",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
                     text = when {
+                        isMessagingVoiceNoteActive ->
+                            "NOTA DE VOZ (${activeVoiceNoteAppName.ifBlank { "Mensajería" }}) · Graves <150 Hz recortados y 1.5–3.5 kHz nítidos (volverá a $assignedBluetoothProfileName)"
                         isVoiceOverrideActive ->
                             "ACTIVO AHORA · Podcast/voz detectado (volverá a $assignedBluetoothProfileName con música)"
                         enabled ->
-                            "Detecta podcasts y videos hablados vía MediaSession y restaura $assignedBluetoothProfileName al volver a música"
+                            "Activo en notas de voz (WhatsApp, Telegram, Messenger), llamadas y podcasts · Restaura $assignedBluetoothProfileName al instante"
                         else ->
-                            "Desactivado · Mantener ecualización musical en todo momento"
+                            "Desactivado · Mantener ecualización musical en notas de voz y podcasts"
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (isVoiceOverrideActive) {
+                    color = if (activeOverride) {
                         MaterialTheme.colorScheme.primary
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
