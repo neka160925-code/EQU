@@ -14,9 +14,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -41,11 +43,14 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Speaker
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -53,10 +58,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -79,7 +86,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.local.EqPresetEntity
+import com.example.data.local.HardwareProfileEntity
 import com.example.data.model.DecisionSource
+import com.example.data.model.HardwareProfileIds
 import com.example.dsp.AudioTransportType
 import com.example.dsp.BassToneCalibrator
 import com.example.dsp.SpectrumMeterState
@@ -104,6 +113,7 @@ fun StudioTabContent(
     onSelectCalibrationFrequency: (Int) -> Unit,
     onPlayCalibrationTone: (Int) -> Unit,
     onStopCalibrationTone: () -> Unit,
+    onSelectHardwareProfile: (String) -> Unit,
     onRefreshBluetooth: () -> Unit,
     onSelectPreset: (Long?) -> Unit,
     onBandChanged: (Int, Float) -> Unit,
@@ -126,6 +136,7 @@ fun StudioTabContent(
 ) {
     var trackTitleInput by rememberSaveable { mutableStateOf("") }
     var trackArtistInput by rememberSaveable { mutableStateOf("") }
+    var showOutputPickerDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -137,7 +148,8 @@ fun StudioTabContent(
             ImmersiveNowPlayingCard(
                 uiState = uiState,
                 onToggleDsp = onToggleDsp,
-                onRefreshBluetooth = onRefreshBluetooth
+                onRefreshBluetooth = onRefreshBluetooth,
+                onOpenOutputPicker = { showOutputPickerDialog = true }
             )
         }
 
@@ -276,13 +288,27 @@ fun StudioTabContent(
 
         item(key = "studio_bottom_spacer", contentType = "spacer") { Spacer(modifier = Modifier.height(16.dp)) }
     }
+
+    if (showOutputPickerDialog) {
+        AudioOutputPickerDialog(
+            selectedProfileId = uiState.settings.selectedHardwareProfileId,
+            connectedDeviceName = uiState.liveState.connectedDevice.deviceName,
+            hardwareProfiles = uiState.hardwareProfiles,
+            onSelectProfile = { profileId ->
+                onSelectHardwareProfile(profileId)
+                showOutputPickerDialog = false
+            },
+            onDismiss = { showOutputPickerDialog = false }
+        )
+    }
 }
 
 @Composable
 private fun ImmersiveNowPlayingCard(
     uiState: BassAiUiState,
     onToggleDsp: (Boolean) -> Unit,
-    onRefreshBluetooth: () -> Unit
+    onRefreshBluetooth: () -> Unit,
+    onOpenOutputPicker: () -> Unit
 ) {
     val live = uiState.liveState
     val dspEnabled = uiState.settings.dspEnabled
@@ -500,108 +526,178 @@ private fun ImmersiveNowPlayingCard(
 
                     Column(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
+                        val primaryHeadline = live.currentTrackTitle.ifBlank { live.activeProfileLabel }
+                        val accentSubtitle = when {
+                            live.currentTrackArtist.isNotBlank() ->
+                                "${live.currentTrackArtist} · ${live.activeProfileLabel}"
+                            live.isNotificationAccessGranted ->
+                                "Escuchando Spotify y YouTube automáticamente"
+                            else ->
+                                "Modo Estudio · Ajuste DSP en tiempo real"
+                        }
+                        val isDuplicateNotifHint = !live.isNotificationAccessGranted &&
+                            live.decisionReason.contains("notificaciones", ignoreCase = true)
+                        val cleanReason = when {
+                            isDuplicateNotifHint ->
+                                "Ecualización activa; activa Acceso a Notificaciones abajo para lectura automática."
+                            live.decisionReason.isNotBlank() &&
+                                !live.decisionReason.equals(accentSubtitle, ignoreCase = true) ->
+                                live.decisionReason
+                            else -> ""
+                        }
+
                         Text(
-                            text = if (live.currentTrackTitle.isNotBlank()) {
-                                live.currentTrackTitle
-                            } else {
-                                live.activeProfileLabel
-                            },
+                            text = primaryHeadline,
                             style = MaterialTheme.typography.titleLarge,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = when {
-                                live.currentTrackArtist.isNotBlank() ->
-                                    "${live.currentTrackArtist} · ${live.activeProfileLabel}"
-                                live.isNotificationAccessGranted ->
-                                    "Escuchando Spotify y YouTube automáticamente..."
-                                else ->
-                                    "Activa Acceso a Notificaciones para lectura en vivo"
-                            },
+                            text = accentSubtitle,
                             style = MaterialTheme.typography.bodyMedium,
                             color = dynamicAccent,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Text(
-                            text = live.decisionReason,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        if (cleanReason.isNotBlank()) {
+                            Text(
+                                text = cleanReason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
 
-                // Detected App + Bluetooth Hardware Output Strip
-                Row(
+                // Full-width vertically stacked App/Session & Audio Output Selector rows
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    // Row 1: App / Active Audio Session (full width)
                     Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.88f),
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.90f),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
-                            .weight(1f)
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .border(
                                 1.dp,
                                 MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
                                 RoundedCornerShape(12.dp)
                             )
                     ) {
-                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                            Text(
-                                text = "APP / SESIÓN",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.GraphicEq,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
                             )
-                            Text(
-                                text = live.detectedAppLabel,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "APP / SESIÓN",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = live.detectedAppLabel,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text(
+                                    text = if (live.isGlobalFallbackActive) {
+                                        "Global #0"
+                                    } else if (live.activeAudioSessionId >= 0) {
+                                        "Sesión #${live.activeAudioSessionId}"
+                                    } else {
+                                        "En espera"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
                         }
                     }
 
-                    val deviceIcon = when (live.connectedDevice.transportType) {
-                        AudioTransportType.BLUETOOTH_A2DP,
-                        AudioTransportType.BLUETOOTH_LE -> Icons.Rounded.BluetoothAudio
-                        AudioTransportType.WIRED_HEADSET -> Icons.Rounded.Headphones
-                        AudioTransportType.INTERNAL_SPEAKER -> Icons.Rounded.Speaker
+                    // Row 2: Audio Output & Hardware Profile Selector (full width with "Cambiar" button)
+                    val deviceIcon = when {
+                        uiState.settings.selectedHardwareProfileId == HardwareProfileIds.SOUNDCORE_LIBERTY_4_NC ->
+                            Icons.Rounded.Headphones
+                        uiState.settings.selectedHardwareProfileId == HardwareProfileIds.BLUETOOTH_SPEAKER_BASS ->
+                            Icons.Rounded.Speaker
+                        live.connectedDevice.transportType == AudioTransportType.BLUETOOTH_A2DP ||
+                            live.connectedDevice.transportType == AudioTransportType.BLUETOOTH_LE ->
+                            Icons.Rounded.BluetoothAudio
+                        live.connectedDevice.transportType == AudioTransportType.WIRED_HEADSET ->
+                            Icons.Rounded.Headphones
+                        else -> Icons.Rounded.Speaker
+                    }
+
+                    val outputModeLabel = if (uiState.settings.selectedHardwareProfileId == HardwareProfileIds.AUTO) {
+                        "SALIDA AUTO · ${live.activeHardwareProfile?.name ?: "Perfil Neutro"}"
+                    } else {
+                        "SALIDA FIJADA · ${live.activeHardwareProfile?.name ?: "Perfil Neutro"}"
                     }
 
                     Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.88f),
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.90f),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
-                            .weight(1.35f)
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
                             .border(
                                 1.dp,
-                                MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f),
+                                MaterialTheme.colorScheme.secondary.copy(alpha = 0.42f),
                                 RoundedCornerShape(12.dp)
                             )
                     ) {
                         Row(
-                            modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Icon(
                                 imageVector = deviceIcon,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.secondary,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(22.dp)
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Column(modifier = Modifier.weight(1f)) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
                                 Text(
-                                    text = live.activeHardwareProfile?.name ?: "Perfil Neutro",
+                                    text = outputModeLabel,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.secondary,
                                     maxLines = 1,
@@ -609,7 +705,7 @@ private fun ImmersiveNowPlayingCard(
                                 )
                                 Text(
                                     text = live.connectedDevice.deviceName,
-                                    style = MaterialTheme.typography.labelLarge,
+                                    style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -626,10 +722,173 @@ private fun ImmersiveNowPlayingCard(
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
+                            FilledTonalButton(
+                                onClick = onOpenOutputPicker,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .wrapContentWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("change_audio_output_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SwapHoriz,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Cambiar",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun AudioOutputPickerDialog(
+    selectedProfileId: String,
+    connectedDeviceName: String,
+    hardwareProfiles: List<HardwareProfileEntity>,
+    onSelectProfile: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Cambiar Salida de Audio",
+                style = MaterialTheme.typography.titleLarge
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Elige el perfil acústico para tu Altavoz, Audífonos Bluetooth o Bocina:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                // Automatic detection option
+                AudioOutputOptionRow(
+                    title = "Automático ($connectedDeviceName)",
+                    subtitle = "Detecta Bluetooth, audífonos o altavoz automáticamente",
+                    icon = Icons.Rounded.BluetoothAudio,
+                    selected = selectedProfileId == HardwareProfileIds.AUTO,
+                    onClick = { onSelectProfile(HardwareProfileIds.AUTO) },
+                    testTag = "output_option_auto"
+                )
+
+                hardwareProfiles.forEach { profile ->
+                    val optionIcon = when (profile.id) {
+                        HardwareProfileIds.SOUNDCORE_LIBERTY_4_NC -> Icons.Rounded.Headphones
+                        HardwareProfileIds.BLUETOOTH_SPEAKER_BASS -> Icons.Rounded.Speaker
+                        HardwareProfileIds.NEUTRAL_CUSTOM -> Icons.Rounded.Speaker
+                        else -> Icons.Rounded.Headphones
+                    }
+                    val displayTitle = when (profile.id) {
+                        HardwareProfileIds.SOUNDCORE_LIBERTY_4_NC -> "Audífonos Bluetooth · ${profile.name}"
+                        HardwareProfileIds.BLUETOOTH_SPEAKER_BASS -> "Bocina · ${profile.name}"
+                        HardwareProfileIds.NEUTRAL_CUSTOM -> "Altavoz / Neutro · ${profile.name}"
+                        else -> profile.name
+                    }
+                    AudioOutputOptionRow(
+                        title = displayTitle,
+                        subtitle = profile.subtitle,
+                        icon = optionIcon,
+                        selected = selectedProfileId == profile.id,
+                        onClick = { onSelectProfile(profile.id) },
+                        testTag = "output_option_${profile.id}"
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cerrar")
+            }
+        }
+    )
+}
+
+@Composable
+private fun AudioOutputOptionRow(
+    title: String,
+    subtitle: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    Surface(
+        color = if (selected) {
+            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .border(
+                1.dp,
+                if (selected) {
+                    MaterialTheme.colorScheme.secondary
+                } else {
+                    MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                },
+                RoundedCornerShape(12.dp)
+            )
+            .clickable(onClick = onClick)
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (selected) {
+                    MaterialTheme.colorScheme.secondary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.size(20.dp)
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            RadioButton(
+                selected = selected,
+                onClick = onClick
+            )
         }
     }
 }

@@ -340,6 +340,7 @@ fun MainScreen(
                                 onSelectCalibrationFrequency = viewModel::selectCalibrationFrequency,
                                 onPlayCalibrationTone = viewModel::playCalibrationTone,
                                 onStopCalibrationTone = viewModel::stopCalibrationTone,
+                                onSelectHardwareProfile = viewModel::selectHardwareProfile,
                                 onRefreshBluetooth = viewModel::refreshBluetooth,
                                 onSelectPreset = viewModel::selectPreset,
                                 onBandChanged = viewModel::updateEqBand,
