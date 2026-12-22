@@ -27,6 +27,8 @@ data class UserSettings(
     val limiterEnabled: Boolean = true,
     val dynamicLoudnessEnabled: Boolean = true,
     val smartStereoEnabled: Boolean = true,
+    val stereoWidthPercent: Float = 50f,
+    val autoVoiceClearModeEnabled: Boolean = true,
     val spotifyGainOffsetDb: Float = 0.0f,
     val youtubeGainOffsetDb: Float = 0.0f,
     val onboardingCompleted: Boolean = false,
@@ -57,6 +59,8 @@ class UserPreferencesRepository(private val context: Context) {
         val LIMITER_ENABLED = booleanPreferencesKey("limiter_enabled")
         val DYNAMIC_LOUDNESS_ENABLED = booleanPreferencesKey("dynamic_loudness_enabled")
         val SMART_STEREO_ENABLED = booleanPreferencesKey("smart_stereo_enabled")
+        val STEREO_WIDTH_PERCENT = floatPreferencesKey("stereo_width_percent")
+        val AUTO_VOICE_CLEAR_ENABLED = booleanPreferencesKey("auto_voice_clear_enabled")
         val SPOTIFY_GAIN_OFFSET_DB = floatPreferencesKey("spotify_gain_offset_db")
         val YOUTUBE_GAIN_OFFSET_DB = floatPreferencesKey("youtube_gain_offset_db")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
@@ -78,6 +82,8 @@ class UserPreferencesRepository(private val context: Context) {
             limiterEnabled = prefs[Keys.LIMITER_ENABLED] ?: true,
             dynamicLoudnessEnabled = prefs[Keys.DYNAMIC_LOUDNESS_ENABLED] ?: true,
             smartStereoEnabled = prefs[Keys.SMART_STEREO_ENABLED] ?: true,
+            stereoWidthPercent = (prefs[Keys.STEREO_WIDTH_PERCENT] ?: 50f).coerceIn(0f, 100f),
+            autoVoiceClearModeEnabled = prefs[Keys.AUTO_VOICE_CLEAR_ENABLED] ?: true,
             spotifyGainOffsetDb = prefs[Keys.SPOTIFY_GAIN_OFFSET_DB] ?: 0.0f,
             youtubeGainOffsetDb = prefs[Keys.YOUTUBE_GAIN_OFFSET_DB] ?: 0.0f,
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
@@ -125,6 +131,14 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setSmartStereoEnabled(enabled: Boolean) {
         context.bassAiDataStore.edit { it[Keys.SMART_STEREO_ENABLED] = enabled }
+    }
+
+    suspend fun setStereoWidthPercent(percent: Float) {
+        context.bassAiDataStore.edit { it[Keys.STEREO_WIDTH_PERCENT] = percent.coerceIn(0f, 100f) }
+    }
+
+    suspend fun setAutoVoiceClearModeEnabled(enabled: Boolean) {
+        context.bassAiDataStore.edit { it[Keys.AUTO_VOICE_CLEAR_ENABLED] = enabled }
     }
 
     suspend fun setSpotifyGainOffsetDb(db: Float) {

@@ -1055,6 +1055,9 @@ fun TenBandEqualizerDeck(
     spectrumFlow: StateFlow<SpectrumMeterState>,
     limiterEnabled: Boolean,
     extraBassDb: Float,
+    stereoWidthPercent: Float,
+    smartStereoEnabled: Boolean,
+    isVoiceClearActive: Boolean,
     onBandChanged: (Int, Float) -> Unit,
     onBandChangeFinished: () -> Unit,
     onSubBassKnobChanged: (Float) -> Unit,
@@ -1063,6 +1066,8 @@ fun TenBandEqualizerDeck(
     onMomentaryBypassChanged: (Boolean) -> Unit,
     onExtraBassChanged: (Float) -> Unit,
     onExtraBassChangeFinished: (Float) -> Unit,
+    onStereoWidthChanged: (Float) -> Unit,
+    onStereoWidthChangeFinished: (Float) -> Unit,
     onRequestAudioPermission: () -> Unit,
     onResetFlat: () -> Unit,
     onSavePresetClick: () -> Unit,
@@ -1079,6 +1084,14 @@ fun TenBandEqualizerDeck(
     LaunchedEffect(extraBassDb) {
         if (!isDraggingExtraBass) {
             localExtraBass = extraBassDb
+        }
+    }
+
+    var localStereoWidth by remember { mutableFloatStateOf(stereoWidthPercent) }
+    var isDraggingStereoWidth by remember { mutableStateOf(false) }
+    LaunchedEffect(stereoWidthPercent) {
+        if (!isDraggingStereoWidth) {
+            localStereoWidth = stereoWidthPercent
         }
     }
 
@@ -1255,7 +1268,7 @@ fun TenBandEqualizerDeck(
                 )
                 DspMetricChip(
                     label = "Estéreo 2–8k",
-                    value = if (telemetry.smartStereoActive) "ABIERTO" else "MONO",
+                    value = if (telemetry.smartStereoActive) "${telemetry.stereoWidthPercent}%" else "MONO",
                     accent = MaterialTheme.colorScheme.secondary,
                     modifier = Modifier.weight(0.95f)
                 )
@@ -1349,6 +1362,85 @@ fun TenBandEqualizerDeck(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("extra_bass_slider")
+                )
+            }
+
+            // 3D Soundstage Stereo Width Slider (opens 2–8 kHz on headphones while locking <120 Hz bass centered)
+            val stereoAccent = MaterialTheme.colorScheme.secondary
+            val stereoBadgeLabel = when {
+                isVoiceClearActive -> "VOZ MONO"
+                !telemetry.isHeadphoneOutput -> "SOLO AUDÍFONOS"
+                !smartStereoEnabled -> "OFF"
+                else -> "${localStereoWidth.toInt()}%"
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "🎧 Amplitud Estéreo",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Escena 3D (2–8 kHz) · Subgraves <120 Hz intactos",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Surface(
+                        color = if (smartStereoEnabled && !isVoiceClearActive && telemetry.isHeadphoneOutput) {
+                            stereoAccent.copy(alpha = 0.18f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHighest
+                        },
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = stereoBadgeLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = if (smartStereoEnabled && !isVoiceClearActive && telemetry.isHeadphoneOutput) {
+                                stereoAccent
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+                Slider(
+                    value = localStereoWidth,
+                    onValueChange = { newVal ->
+                        isDraggingStereoWidth = true
+                        localStereoWidth = newVal
+                        onStereoWidthChanged(newVal)
+                    },
+                    onValueChangeFinished = {
+                        isDraggingStereoWidth = false
+                        onStereoWidthChangeFinished(localStereoWidth)
+                    },
+                    valueRange = 0f..100f,
+                    steps = 19,
+                    enabled = smartStereoEnabled && !isVoiceClearActive,
+                    colors = SliderDefaults.colors(
+                        thumbColor = stereoAccent,
+                        activeTrackColor = stereoAccent,
+                        inactiveTrackColor = MaterialTheme.colorScheme.outline
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("stereo_width_slider")
                 )
             }
         }

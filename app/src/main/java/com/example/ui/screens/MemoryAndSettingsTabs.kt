@@ -383,6 +383,7 @@ fun SettingsTabContent(
     onToggleLimiter: (Boolean) -> Unit,
     onToggleDynamicLoudness: (Boolean) -> Unit,
     onToggleSmartStereo: (Boolean) -> Unit,
+    onToggleAutoVoiceClear: (Boolean) -> Unit,
     onSpotifyGainOffsetChanged: (Float) -> Unit,
     onSpotifyGainOffsetFinished: (Float) -> Unit,
     onYoutubeGainOffsetChanged: (Float) -> Unit,
@@ -470,12 +471,19 @@ fun SettingsTabContent(
                     title = "Loudness Adaptativo (Fletcher-Munson · ${uiState.dspTelemetry.volumePercent}%)",
                     subtitle = String.format(
                         Locale.US,
-                        "Escala 31/62 Hz: hasta +4.0 dB bajo 35%% y atenúa sobre 75%% (activo: %+.1f dB)",
+                        "Escala 31/62 Hz: hasta +4.5 dB bajo 40%% y 0 dB sobre 75%% (activo: %+.1f dB)",
                         uiState.dspTelemetry.loudnessBoostDb
                     ),
                     checked = uiState.settings.dynamicLoudnessEnabled,
                     onCheckedChange = onToggleDynamicLoudness,
                     testTag = "settings_loudness_switch"
+                )
+                SettingToggleRow(
+                    title = "🎙️ Modo Voz Clara Automático",
+                    subtitle = "Detecta podcasts y videos hablados vía MediaSession y vuelve a tu perfil Bluetooth con música",
+                    checked = uiState.settings.autoVoiceClearModeEnabled,
+                    onCheckedChange = onToggleAutoVoiceClear,
+                    testTag = "settings_auto_voice_clear_switch"
                 )
                 Text(
                     text = "Reconector AudioPlaybackCallback activo · Reconexiones automáticas: ${uiState.dspTelemetry.reconnectionsCount}",

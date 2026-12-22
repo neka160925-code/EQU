@@ -57,6 +57,7 @@ data class DspTargetProfile(
     val mbcEnabled: Boolean,
     val limiterEnabled: Boolean,
     val smartStereoEnabled: Boolean = true,
+    val stereoWidthAmount: Float = 0.5f, // 0.0f..1.0f continuous 3D soundstage width (2kHz-8kHz)
     val isHeadphoneProfile: Boolean = true,
     val appGainOffsetDb: Float = 0f,
     val loudnessBoost31HzDb: Float = 0f,
@@ -74,6 +75,8 @@ data class DspTelemetry(
     val inputGainDb: Float = 0f,
     val activeAppGainOffsetDb: Float = 0f,
     val smartStereoActive: Boolean = false,
+    val stereoWidthPercent: Int = 50,
+    val isHeadphoneOutput: Boolean = true,
     val mbcLowBandActive: Boolean = true,
     val mbcLowThresholdDb: Float = -16.0f,
     val mbcLowRatio: Float = 3.2f,
@@ -321,13 +324,62 @@ class AudioDspManager {
             }
         }
 
+        val effectiveLoudnessDisplay = if (target.hardwareProfile?.highPassCut31Hz == true && target.loudnessBoost31HzDb > 0f) {
+            target.loudnessBoost62HzDb
+        } else {
+            target.loudnessBoost31HzDb
+        }
+
         _telemetry.value = _telemetry.value.copy(
             isEnabled = isEnabledFlag,
             isMomentaryBypassed = isMomentaryBypassFlag,
             appliedBandsDb = currentBands.toList(),
             inputGainDb = targetInputGain,
             activeAppGainOffsetDb = target.appGainOffsetDb,
+            loudnessBoostDb = effectiveLoudnessDisplay,
+            volumePercent = target.volumePercent,
             isTransitioning = false
+        )
+    }
+
+    /**
+     * Zero-glitch fast path for continuous "🎧 Amplitud Estéreo (3D Soundstage)" slider drags.
+     * Directly updates ONLY the multi-channel PostEq stage (2 kHz - 8 kHz) while keeping
+     * sub-bass (<120 Hz) strictly centered at 0.0 dB on both channels.
+     */
+    fun updateStereoWidthFast(
+        widthAmount: Float,
+        smartStereoEnabled: Boolean,
+        isHeadphoneProfile: Boolean
+    ) {
+        val clamped = widthAmount.coerceIn(0f, 1f)
+        val effectiveActive = smartStereoEnabled && isHeadphoneProfile && clamped > 0.01f
+        lastTarget = lastTarget?.copy(
+            stereoWidthAmount = clamped,
+            smartStereoEnabled = smartStereoEnabled,
+            isHeadphoneProfile = isHeadphoneProfile
+        )
+        synchronized(lock) {
+            val dp = dynamicsProcessing
+            if (dp != null) {
+                try {
+                    dp.setPostEqByChannelIndex(
+                        0,
+                        buildSmartStereoPostEq(channelIndex = 0, active = effectiveActive, widthAmount = clamped)
+                    )
+                    dp.setPostEqByChannelIndex(
+                        1,
+                        buildSmartStereoPostEq(channelIndex = 1, active = effectiveActive, widthAmount = clamped)
+                    )
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Failed fast Stereo Width update: ${t.message}")
+                }
+            }
+        }
+        _telemetry.value = _telemetry.value.copy(
+            smartStereoActive = effectiveActive,
+            stereoWidthPercent = (clamped * 100f).toInt().coerceIn(0, 100),
+            isHeadphoneOutput = isHeadphoneProfile
         )
     }
 
@@ -396,7 +448,8 @@ class AudioDspManager {
         val mbcThreshold = target.hardwareProfile?.mbcThresholdDb ?: -16.0f
         val mbcRatio = target.hardwareProfile?.mbcRatio ?: 3.2f
         val targetMbcPostGain = if (mbcActive) (1.2f + target.extraBassDb * 0.25f).coerceIn(0f, 4.0f) else 0f
-        val smartStereoActive = target.smartStereoEnabled && target.isHeadphoneProfile
+        val clampedStereoWidth = target.stereoWidthAmount.coerceIn(0f, 1f)
+        val smartStereoActive = target.smartStereoEnabled && target.isHeadphoneProfile && clampedStereoWidth > 0.01f
 
         val effectiveLoudnessDisplay = if (target.hardwareProfile?.highPassCut31Hz == true && target.loudnessBoost31HzDb > 0f) {
             target.loudnessBoost62HzDb
@@ -418,7 +471,8 @@ class AudioDspManager {
                 mbcRatio = mbcRatio,
                 mbcLowPostGainDb = currentMbcPostGainDb,
                 limiterEnabled = target.limiterEnabled,
-                smartStereoActive = smartStereoActive
+                smartStereoActive = smartStereoActive,
+                stereoWidthAmount = clampedStereoWidth
             )
             _telemetry.value = _telemetry.value.copy(
                 isEnabled = isEnabledFlag,
@@ -427,6 +481,8 @@ class AudioDspManager {
                 inputGainDb = currentInputGainDb,
                 activeAppGainOffsetDb = target.appGainOffsetDb,
                 smartStereoActive = smartStereoActive,
+                stereoWidthPercent = (clampedStereoWidth * 100f).toInt().coerceIn(0, 100),
+                isHeadphoneOutput = target.isHeadphoneProfile,
                 mbcLowBandActive = mbcActive,
                 mbcLowThresholdDb = mbcThreshold,
                 mbcLowRatio = mbcRatio,
@@ -472,7 +528,8 @@ class AudioDspManager {
                     mbcRatio = mbcRatio,
                     mbcLowPostGainDb = interpMbcGain,
                     limiterEnabled = target.limiterEnabled,
-                    smartStereoActive = smartStereoActive
+                    smartStereoActive = smartStereoActive,
+                    stereoWidthAmount = clampedStereoWidth
                 )
 
                 _telemetry.value = _telemetry.value.copy(
@@ -482,6 +539,8 @@ class AudioDspManager {
                     inputGainDb = interpInputGain,
                     activeAppGainOffsetDb = target.appGainOffsetDb,
                     smartStereoActive = smartStereoActive,
+                    stereoWidthPercent = (clampedStereoWidth * 100f).toInt().coerceIn(0, 100),
+                    isHeadphoneOutput = target.isHeadphoneProfile,
                     mbcLowBandActive = mbcActive,
                     mbcLowThresholdDb = mbcThreshold,
                     mbcLowRatio = mbcRatio,
@@ -553,7 +612,7 @@ class AudioDspManager {
         builder.setMbcByChannelIndex(0, mbc)
         builder.setMbcByChannelIndex(1, mbc)
 
-        val flatPostEq = buildSmartStereoPostEq(channelIndex = 0, active = false)
+        val flatPostEq = buildSmartStereoPostEq(channelIndex = 0, active = false, widthAmount = 0f)
         builder.setPostEqByChannelIndex(0, flatPostEq)
         builder.setPostEqByChannelIndex(1, flatPostEq)
 
@@ -574,18 +633,24 @@ class AudioDspManager {
     }
 
     /**
-     * Multi-channel PostEq stage for Smart Stereo:
-     * - Band 0 (<=120 Hz): strictly 0.0 dB on BOTH channels so low-end stays rock-solid & centered.
-     * - Bands 1..3 (2 kHz, 4 kHz, 8 kHz): complementary inter-aural micro-shaping on headphone profiles
-     *   to widen mid/high soundstage without hollowing out vocals or destabilizing bass.
+     * Multi-channel PostEq stage for Smart Stereo / 3D Soundstage:
+     * - Band 0 (<=120 Hz): strictly 0.0 dB on BOTH channels so low-end punch stays rock-solid & centered.
+     * - Bands 1..3 (2 kHz, 4 kHz, 8 kHz): complementary inter-aural micro-shaping scaled continuously
+     *   by [widthAmount] (0.0..1.0) on headphone profiles to open the 3D soundstage without hollowing vocals.
      */
-    private fun buildSmartStereoPostEq(channelIndex: Int, active: Boolean): DynamicsProcessing.Eq {
-        val postEq = DynamicsProcessing.Eq(true, active, 4)
+    private fun buildSmartStereoPostEq(
+        channelIndex: Int,
+        active: Boolean,
+        widthAmount: Float
+    ): DynamicsProcessing.Eq {
+        val scale = if (active) (widthAmount.coerceIn(0f, 1f) * 2.0f) else 0f // 0.5 -> 1.0x, 1.0 -> 2.0x
+        val effectiveOn = active && scale > 0.01f
+        val postEq = DynamicsProcessing.Eq(true, effectiveOn, 4)
         val isLeft = channelIndex == 0
-        val gain120Hz = 0.0f // Always centered <120 Hz
-        val gain2kHz = if (!active) 0f else if (isLeft) 0.9f else -0.55f
-        val gain4kHz = if (!active) 0f else if (isLeft) -0.55f else 0.95f
-        val gain8kHz = if (!active) 0f else if (isLeft) 0.85f else -0.45f
+        val gain120Hz = 0.0f // Always centered <120 Hz for full sub-bass punch
+        val gain2kHz = if (!effectiveOn) 0f else if (isLeft) 0.90f * scale else -0.55f * scale
+        val gain4kHz = if (!effectiveOn) 0f else if (isLeft) -0.55f * scale else 0.95f * scale
+        val gain8kHz = if (!effectiveOn) 0f else if (isLeft) 0.85f * scale else -0.45f * scale
 
         postEq.setBand(0, DynamicsProcessing.EqBand(true, 120f, gain120Hz))
         postEq.setBand(1, DynamicsProcessing.EqBand(true, 2000f, gain2kHz))
@@ -602,7 +667,8 @@ class AudioDspManager {
         mbcRatio: Float,
         mbcLowPostGainDb: Float,
         limiterEnabled: Boolean,
-        smartStereoActive: Boolean
+        smartStereoActive: Boolean,
+        stereoWidthAmount: Float
     ) {
         synchronized(lock) {
             val dp = dynamicsProcessing ?: return
@@ -653,9 +719,15 @@ class AudioDspManager {
                 dp.setMbcByChannelIndex(0, mbc)
                 dp.setMbcByChannelIndex(1, mbc)
 
-                // Multi-channel Smart Stereo aperture (2 kHz - 8 kHz) on headphones only
-                dp.setPostEqByChannelIndex(0, buildSmartStereoPostEq(channelIndex = 0, active = smartStereoActive))
-                dp.setPostEqByChannelIndex(1, buildSmartStereoPostEq(channelIndex = 1, active = smartStereoActive))
+                // Multi-channel Smart Stereo 3D aperture (2 kHz - 8 kHz) on headphones only
+                dp.setPostEqByChannelIndex(
+                    0,
+                    buildSmartStereoPostEq(channelIndex = 0, active = smartStereoActive, widthAmount = stereoWidthAmount)
+                )
+                dp.setPostEqByChannelIndex(
+                    1,
+                    buildSmartStereoPostEq(channelIndex = 1, active = smartStereoActive, widthAmount = stereoWidthAmount)
+                )
 
                 val limiter = DynamicsProcessing.Limiter(
                     true,

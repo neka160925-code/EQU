@@ -67,6 +67,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val updateState: StateFlow<AppUpdateState> = _updateState.asStateFlow()
 
     private var extraBassPersistJob: Job? = null
+    private var stereoWidthPersistJob: Job? = null
     private var spotifyGainPersistJob: Job? = null
     private var youtubeGainPersistJob: Job? = null
 
@@ -140,23 +141,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleDynamicLoudness(enabled: Boolean) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             preferences.setDynamicLoudnessEnabled(enabled)
             _snackbarMessage.value = if (enabled) {
-                "Loudness Adaptativo (Fletcher-Munson) activado (+4 dB <35% · protege >75%)"
+                "Loudness Dinámico (Fletcher-Munson) activado (+4.5 dB <40% · 0 dB >75%)"
             } else {
-                "Loudness Adaptativo (Fletcher-Munson) desactivado"
+                "Loudness Dinámico (Fletcher-Munson) desactivado"
             }
         }
     }
 
     fun toggleSmartStereo(enabled: Boolean) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             preferences.setSmartStereoEnabled(enabled)
             _snackbarMessage.value = if (enabled) {
-                "Estéreo Inteligente activado (<120 Hz centrado · 2–8 kHz abierto en audífonos)"
+                "Estéreo 3D Inteligente activado (<120 Hz centrado · 2–8 kHz abierto en audífonos)"
             } else {
-                "Estéreo Inteligente desactivado"
+                "Estéreo 3D Inteligente desactivado"
+            }
+        }
+    }
+
+    fun setStereoWidthPercent(percent: Float) {
+        val clamped = percent.coerceIn(0f, 100f)
+        BassAiEngineHub.updateStereoWidthLive(clamped)
+        stereoWidthPersistJob?.cancel()
+        stereoWidthPersistJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(SLIDER_PERSIST_DEBOUNCE_MS)
+            preferences.setStereoWidthPercent(clamped)
+        }
+    }
+
+    fun commitStereoWidthPercent(percent: Float) {
+        val clamped = percent.coerceIn(0f, 100f)
+        stereoWidthPersistJob?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            preferences.setStereoWidthPercent(clamped)
+        }
+    }
+
+    fun toggleAutoVoiceClearMode(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            preferences.setAutoVoiceClearModeEnabled(enabled)
+            _snackbarMessage.value = if (enabled) {
+                "🎙️ Modo Voz Clara Automático activado (detecta podcasts y videos hablados)"
+            } else {
+                "Modo Voz Clara Automático desactivado · Perfil Bluetooth restaurado"
             }
         }
     }

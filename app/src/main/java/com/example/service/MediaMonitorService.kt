@@ -73,11 +73,30 @@ data class LiveEngineState(
     val decisionReason: String = "Activa el acceso a notificaciones para detectar Spotify y YouTube automáticamente.",
     val currentUserBandsDb: List<Float> = listOf(7.0f, 6.0f, 3.2f, 0.4f, -1.2f, -0.4f, 0.8f, 1.5f, 1.2f, 0.8f),
     val currentPreAmpOffsetDb: Float = 0f,
+    val isAutoVoiceClearActive: Boolean = false,
     val isAnalyzingAi: Boolean = false,
     val aiErrorMessage: String? = null,
     val isOnline: Boolean = false,
     val isNotificationAccessGranted: Boolean = false,
     val isServiceRunning: Boolean = false
+)
+
+private data class MusicProfileSnapshot(
+    val userBandsDb: List<Float>,
+    val preAmpOffsetDb: Float,
+    val activeProfileLabel: String,
+    val decisionSource: DecisionSource,
+    val activeCategory: EqCategory?,
+    val decisionReason: String
+)
+
+private data class TrackMetadataContext(
+    val title: String,
+    val artist: String,
+    val album: String = "",
+    val genre: String = "",
+    val packageName: String? = null,
+    val durationMs: Long = 0L
 )
 
 /**
@@ -126,10 +145,20 @@ object BassAiEngineHub {
     @Volatile
     private var liveExtraBassOverrideDb: Float? = null
     @Volatile
+    private var liveStereoWidthOverridePercent: Float? = null
+    @Volatile
     private var liveSpotifyGainOverrideDb: Float? = null
     @Volatile
     private var liveYoutubeGainOverrideDb: Float? = null
     private var debouncedSyncJob: Job? = null
+
+    @Volatile
+    private var savedMusicSnapshot: MusicProfileSnapshot? = null
+    @Volatile
+    private var lastTrackContext: TrackMetadataContext? = null
+
+    private val VOICE_CLEAR_CURVE_DB: List<Float> =
+        listOf(-4.5f, -3.0f, -1.5f, 0.5f, 2.2f, 3.8f, 4.5f, 3.0f, 0.5f, -1.5f)
 
     private var hardwareProfilesCache: List<HardwareProfileEntity> = emptyList()
     private val openAppSessions = LinkedHashMap<Int, String>() // sessionId -> packageName
@@ -237,10 +266,26 @@ object BassAiEngineHub {
                 val prev = latestSettings
                 latestSettings = settings
                 liveExtraBassOverrideDb = null
+                liveStereoWidthOverridePercent = null
                 liveSpotifyGainOverrideDb = null
                 liveYoutubeGainOverrideDb = null
                 dspManager.setEnabled(settings.dspEnabled)
                 refreshSessionAttachment()
+
+                // Handle live toggling of "🎙️ Modo Voz Clara Automático"
+                if (prev.autoVoiceClearModeEnabled != settings.autoVoiceClearModeEnabled) {
+                    if (!settings.autoVoiceClearModeEnabled && _liveState.value.isAutoVoiceClearActive) {
+                        restoreSavedMusicProfileIfNeeded(smooth = true)
+                        return@collect
+                    } else if (settings.autoVoiceClearModeEnabled && !_liveState.value.isAutoVoiceClearActive) {
+                        val ctx = lastTrackContext
+                        if (ctx != null && isSpokenVoiceContent(ctx)) {
+                            activateTemporaryVoiceClearMode(ctx)
+                            return@collect
+                        }
+                    }
+                }
+
                 // Avoid redundant 1-second smooth ramp when only slider-persisted gains just landed in DataStore
                 val onlyGainSliderChanged = prev.dspEnabled == settings.dspEnabled &&
                     prev.selectedHardwareProfileId == settings.selectedHardwareProfileId &&
@@ -248,7 +293,8 @@ object BassAiEngineHub {
                     prev.limiterEnabled == settings.limiterEnabled &&
                     prev.smartStereoEnabled == settings.smartStereoEnabled &&
                     prev.dynamicLoudnessEnabled == settings.dynamicLoudnessEnabled &&
-                    prev.manualPresetId == settings.manualPresetId
+                    prev.manualPresetId == settings.manualPresetId &&
+                    prev.autoVoiceClearModeEnabled == settings.autoVoiceClearModeEnabled
                 recomputeHardwareAndDsp(smooth = !onlyGainSliderChanged)
             }
         }
@@ -267,7 +313,8 @@ object BassAiEngineHub {
         scope.launch {
             loudnessMonitor.state.collect { loudness ->
                 latestLoudness = loudness
-                recomputeHardwareAndDsp(smooth = false)
+                // Zero-glitch real-time Fletcher-Munson update on 31 Hz & 62 Hz when physical volume changes
+                applyLiveBandsFastPath(intArrayOf(0, 1))
             }
         }
 
@@ -338,7 +385,10 @@ object BassAiEngineHub {
         artist: String,
         packageName: String? = null,
         sourceAppName: String? = null,
-        albumArt: Bitmap? = null
+        albumArt: Bitmap? = null,
+        album: String = "",
+        genre: String = "",
+        durationMs: Long = 0L
     ) {
         ensureInitialized(context)
         val cleanTitle = title.trim()
@@ -361,7 +411,10 @@ object BassAiEngineHub {
             artist = cleanArtist,
             sourceAppName = resolvedApp,
             detectedPackage = packageName,
-            albumArt = albumArt
+            albumArt = albumArt,
+            album = album,
+            genre = genre,
+            durationMs = durationMs
         )
     }
 
@@ -370,11 +423,24 @@ object BassAiEngineHub {
         artist: String,
         sourceAppName: String? = null,
         detectedPackage: String? = null,
-        albumArt: Bitmap? = null
+        albumArt: Bitmap? = null,
+        album: String = "",
+        genre: String = "",
+        durationMs: Long = 0L
     ) {
         val cleanTitle = title.trim()
         val cleanArtist = artist.trim()
         if (cleanTitle.isEmpty()) return
+
+        val trackCtx = TrackMetadataContext(
+            title = cleanTitle,
+            artist = cleanArtist,
+            album = album.trim(),
+            genre = genre.trim(),
+            packageName = detectedPackage ?: _liveState.value.detectedAppPackage,
+            durationMs = durationMs
+        )
+        lastTrackContext = trackCtx
 
         scope.launch {
             val online = decisionEngine.isInternetAvailable()
@@ -390,19 +456,42 @@ object BassAiEngineHub {
             )
 
             val settings = preferencesRepository.settingsFlow.first()
+
+            // Automatic Clear Voice Mode: detect podcasts / spoken videos via MediaSession metadata
+            if (settings.autoVoiceClearModeEnabled && isSpokenVoiceContent(trackCtx)) {
+                activateTemporaryVoiceClearMode(trackCtx)
+                return@launch
+            }
+
+            // Returning from temporary Clear Voice Mode back to music -> clear voice override & restore Bluetooth profile
+            val returningFromVoice = _liveState.value.isAutoVoiceClearActive
+            if (returningFromVoice) {
+                savedMusicSnapshot = null
+                _liveState.value = _liveState.value.copy(isAutoVoiceClearActive = false)
+            }
+
             val decision = decisionEngine.resolveTrackProfile(
                 title = cleanTitle,
                 artist = cleanArtist,
                 settings = settings
             )
 
+            // If AI/Room classified as VOCAL_CLEAR while autoVoiceClearModeEnabled is ON, also mark voice clear active
+            val aiDetectedVoice = settings.autoVoiceClearModeEnabled && decision.category == EqCategory.VOCAL_CLEAR
+            val appliedBands = if (aiDetectedVoice) VOICE_CLEAR_CURVE_DB else decision.bandsDb
+
             _liveState.value = _liveState.value.copy(
                 decisionSource = decision.source,
-                activeProfileLabel = decision.appliedLabel,
+                activeProfileLabel = if (aiDetectedVoice) "🎙️ Voz Clara (Auto)" else decision.appliedLabel,
                 activeCategory = decision.category,
-                decisionReason = decision.reasonEs,
-                currentUserBandsDb = decision.bandsDb,
-                currentPreAmpOffsetDb = decision.preAmpOffsetDb,
+                decisionReason = if (returningFromVoice && !aiDetectedVoice) {
+                    "Música detectada · Restaurado tu perfil Bluetooth asignado (${decision.appliedLabel})."
+                } else {
+                    decision.reasonEs
+                },
+                currentUserBandsDb = appliedBands,
+                currentPreAmpOffsetDb = if (aiDetectedVoice) -2.5f else decision.preAmpOffsetDb,
+                isAutoVoiceClearActive = aiDetectedVoice,
                 isAnalyzingAi = false,
                 aiErrorMessage = decision.aiErrorMessage,
                 isOnline = decisionEngine.isInternetAvailable()
@@ -412,12 +501,110 @@ object BassAiEngineHub {
         }
     }
 
+    private fun activateTemporaryVoiceClearMode(ctx: TrackMetadataContext) {
+        val current = _liveState.value
+        if (!current.isAutoVoiceClearActive) {
+            savedMusicSnapshot = MusicProfileSnapshot(
+                userBandsDb = current.currentUserBandsDb,
+                preAmpOffsetDb = current.currentPreAmpOffsetDb,
+                activeProfileLabel = current.activeProfileLabel,
+                decisionSource = current.decisionSource,
+                activeCategory = current.activeCategory,
+                decisionReason = current.decisionReason
+            )
+        }
+        _liveState.value = current.copy(
+            decisionSource = DecisionSource.KEYWORD_OFFLINE,
+            activeProfileLabel = "🎙️ Voz Clara (Auto)",
+            activeCategory = EqCategory.VOCAL_CLEAR,
+            decisionReason = "Podcast o video hablado detectado (${ctx.title}) · Volverá a tu perfil Bluetooth al sonar música.",
+            currentUserBandsDb = VOICE_CLEAR_CURVE_DB,
+            currentPreAmpOffsetDb = -2.5f,
+            isAutoVoiceClearActive = true,
+            isAnalyzingAi = false,
+            aiErrorMessage = null
+        )
+        recomputeHardwareAndDsp(smooth = true)
+    }
+
+    private fun restoreSavedMusicProfileIfNeeded(smooth: Boolean) {
+        val snapshot = savedMusicSnapshot
+        savedMusicSnapshot = null
+        if (snapshot != null) {
+            _liveState.value = _liveState.value.copy(
+                currentUserBandsDb = snapshot.userBandsDb,
+                currentPreAmpOffsetDb = snapshot.preAmpOffsetDb,
+                activeProfileLabel = snapshot.activeProfileLabel,
+                decisionSource = snapshot.decisionSource,
+                activeCategory = snapshot.activeCategory,
+                decisionReason = "Modo Voz Clara desactivado · Restaurado perfil Bluetooth de música.",
+                isAutoVoiceClearActive = false
+            )
+        } else {
+            _liveState.value = _liveState.value.copy(isAutoVoiceClearActive = false)
+        }
+        recomputeHardwareAndDsp(smooth = smooth)
+    }
+
+    /**
+     * Detects podcasts, interviews, audiobooks, talk shows, and spoken YouTube videos
+     * from MediaSession metadata without affecting normal music tracks.
+     */
+    private fun isSpokenVoiceContent(ctx: TrackMetadataContext): Boolean {
+        val pkg = ctx.packageName.orEmpty().lowercase()
+        val spokenApps = setOf(
+            "com.google.android.apps.podcasts",
+            "au.com.shiftyjelly.pocketcasts",
+            "com.audible.application",
+            "com.ivoox.app",
+            "com.bambuna.podcastaddict",
+            "com.castbox.audiobook.radio.podcast"
+        )
+        if (pkg in spokenApps) return true
+
+        val genre = ctx.genre.lowercase()
+        if (genre.contains("podcast") || genre.contains("spoken") || genre.contains("speech") ||
+            genre.contains("audiobook") || genre.contains("talk") || genre.contains("news")
+        ) {
+            return true
+        }
+
+        val combined = "${ctx.title} ${ctx.artist} ${ctx.album}".lowercase()
+        val musicIndicators = listOf(
+            "official video", "official audio", "music video", "video oficial", "audio oficial",
+            "lyric", "letra", "remix", "vevo", "ft.", "feat.", "prod.", "dj ", "club mix",
+            "album", "álbum", "phonk", "reggaeton", "reggaetón", "trap", "live session", "acoustic"
+        )
+        val hasStrongMusicHint = musicIndicators.any { combined.contains(it) }
+
+        val spokenKeywords = listOf(
+            "podcast", "episodio", "episode", "ep.", "entrevista", "interview", "charla",
+            "ted talk", "noticias", "news", "debate", "documental", "audiolibro", "audiobook",
+            "tutorial", "curso", "explicado", "historia de", "análisis", "analisis",
+            "review", "reseña", "vlog", "reacción", "reaccion", "opinión", "opinion",
+            "conferencia", "mesa redonda", "wild project", "jordi wild", "joe rogan",
+            "leyendas legendarias", "la cotorrisa", "se regalan dudas", "creativo",
+            "stand up", "monólogo", "monologo", "storytime", "unboxing", "resumen"
+        )
+        if (spokenKeywords.any { combined.contains(it) } && !hasStrongMusicHint) {
+            return true
+        }
+
+        // Long YouTube videos (>= 12 min) without music indicators are typically podcasts/essays/talks
+        if (pkg == "com.google.android.youtube" && ctx.durationMs >= 12L * 60_000L && !hasStrongMusicHint) {
+            return true
+        }
+
+        return false
+    }
+
     fun applyManualPreset(presetId: Long?) {
         scope.launch {
             preferencesRepository.setManualPresetId(presetId)
             if (presetId != null) {
                 val preset = repository.getPresetById(presetId)
                 if (preset != null) {
+                    savedMusicSnapshot = null
                     preferencesRepository.setExtraBassDb(preset.extraBassDb)
                     _liveState.value = _liveState.value.copy(
                         decisionSource = DecisionSource.MANUAL_PRESET,
@@ -426,6 +613,7 @@ object BassAiEngineHub {
                         decisionReason = preset.description.ifBlank { "Preset manual activo." },
                         currentUserBandsDb = preset.bandsCsv.parseBandsCsv(),
                         currentPreAmpOffsetDb = preset.preAmpOffsetDb,
+                        isAutoVoiceClearActive = false,
                         aiErrorMessage = null
                     )
                     recomputeHardwareAndDsp(smooth = true)
@@ -437,6 +625,7 @@ object BassAiEngineHub {
                     analyzeAndApplyTrack(state.currentTrackTitle, state.currentTrackArtist)
                 } else {
                     _liveState.value = state.copy(
+                        isAutoVoiceClearActive = false,
                         decisionReason = "Modo Híbrido Automático reactivado (Offline-First + IA)."
                     )
                 }
@@ -500,6 +689,24 @@ object BassAiEngineHub {
     fun updateExtraBassLive(db: Float) {
         liveExtraBassOverrideDb = db.coerceIn(0f, 8f)
         applyLiveBandsFastPath(intArrayOf(0, 1, 2))
+    }
+
+    /**
+     * Zero-glitch fast-path live drag for "🎧 Amplitud Estéreo (3D Soundstage)" (0%..100%).
+     * Adjusts ONLY PostEq (2 kHz - 8 kHz) while keeping sub-bass (<120 Hz) centered and punchy.
+     */
+    fun updateStereoWidthLive(percent: Float) {
+        val clampedPercent = percent.coerceIn(0f, 100f)
+        liveStereoWidthOverridePercent = clampedPercent
+        val state = _liveState.value
+        val hwProfile = state.activeHardwareProfile ?: resolveActiveHardwareProfile(state)
+        val headphoneProfile = isHeadphoneHardwareProfile(hwProfile, state.connectedDevice)
+        val effectiveSmartStereo = latestSettings.smartStereoEnabled && !state.isAutoVoiceClearActive
+        dspManager.updateStereoWidthFast(
+            widthAmount = clampedPercent / 100f,
+            smartStereoEnabled = effectiveSmartStereo,
+            isHeadphoneProfile = headphoneProfile
+        )
     }
 
     /**
@@ -702,20 +909,34 @@ object BassAiEngineHub {
         state: LiveEngineState,
         hwProfile: HardwareProfileEntity?
     ): DspTargetProfile {
-        val loudness31 = if (latestSettings.dynamicLoudnessEnabled) latestLoudness.boost31HzDb else 0f
-        val loudness62 = if (latestSettings.dynamicLoudnessEnabled) latestLoudness.boost62HzDb else 0f
+        val isVoiceOverride = state.isAutoVoiceClearActive
+        // During temporary Auto Voice Clear Mode, bypass heavy bass hardware curves & Extra Bass
+        // so spoken vocals stay ultra-crisp, returning cleanly to the assigned Bluetooth profile on music.
+        val effectiveHwProfile = if (isVoiceOverride) {
+            hardwareProfilesCache.firstOrNull { it.id == HardwareProfileIds.NEUTRAL_CUSTOM }
+        } else {
+            hwProfile
+        }
+        val loudness31 = if (latestSettings.dynamicLoudnessEnabled && !isVoiceOverride) latestLoudness.boost31HzDb else 0f
+        val loudness62 = if (latestSettings.dynamicLoudnessEnabled && !isVoiceOverride) latestLoudness.boost62HzDb else 0f
         val appGainOffset = resolveActiveAppGainOffsetDb(state)
         val headphoneProfile = isHeadphoneHardwareProfile(hwProfile, state.connectedDevice)
-        val effectiveExtraBass = liveExtraBassOverrideDb ?: latestSettings.extraBassDb
+        val effectiveExtraBass = if (isVoiceOverride) 0f else (liveExtraBassOverrideDb ?: latestSettings.extraBassDb)
+        val effectiveStereoWidth = if (isVoiceOverride) {
+            0f
+        } else {
+            ((liveStereoWidthOverridePercent ?: latestSettings.stereoWidthPercent) / 100f).coerceIn(0f, 1f)
+        }
 
         return DspTargetProfile(
             userBandsDb = state.currentUserBandsDb,
-            hardwareProfile = hwProfile,
+            hardwareProfile = effectiveHwProfile,
             extraBassDb = effectiveExtraBass,
             preAmpOffsetDb = state.currentPreAmpOffsetDb,
-            mbcEnabled = latestSettings.mbcEnabled,
+            mbcEnabled = latestSettings.mbcEnabled && !isVoiceOverride,
             limiterEnabled = latestSettings.limiterEnabled,
-            smartStereoEnabled = latestSettings.smartStereoEnabled,
+            smartStereoEnabled = latestSettings.smartStereoEnabled && !isVoiceOverride,
+            stereoWidthAmount = effectiveStereoWidth,
             isHeadphoneProfile = headphoneProfile,
             appGainOffsetDb = appGainOffset,
             loudnessBoost31HzDb = loudness31,
@@ -782,6 +1003,8 @@ class MediaMonitorService : NotificationListenerService() {
     override fun onCreate() {
         super.onCreate()
         BassAiEngineHub.ensureInitialized(applicationContext)
+        // Ensure physical VOLUME_CHANGED_ACTION BroadcastReceiver on STREAM_MUSIC is active inside the audio service
+        BassAiEngineHub.loudnessMonitor.start()
         mediaSessionManager = getSystemService(MediaSessionManager::class.java)
 
         // Re-sync controllers whenever monitored package list changes in DataStore
@@ -965,6 +1188,10 @@ class MediaMonitorService : NotificationListenerService() {
                 ?: metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)
             )?.trim().orEmpty()
 
+        val album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM)?.trim().orEmpty()
+        val genre = metadata.getString(MediaMetadata.METADATA_KEY_GENRE)?.trim().orEmpty()
+        val durationMs = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION).coerceAtLeast(0L)
+
         val rawArt = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
             ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
             ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
@@ -984,13 +1211,16 @@ class MediaMonitorService : NotificationListenerService() {
         }
 
         if (title.isNotBlank()) {
-            Log.d(TAG, "MediaSession detected [$packageName]: $artist - $title (art=${scaledArt != null})")
+            Log.d(TAG, "MediaSession detected [$packageName]: $artist - $title (album=$album, genre=$genre, dur=${durationMs}ms)")
             BassAiEngineHub.onTrackMetadataDetected(
                 context = applicationContext,
                 title = title,
                 artist = artist,
                 packageName = packageName,
-                albumArt = scaledArt
+                albumArt = scaledArt,
+                album = album,
+                genre = genre,
+                durationMs = durationMs
             )
         }
     }

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Speaker
@@ -87,6 +88,7 @@ fun StudioTabContent(
     onToggleDsp: (Boolean) -> Unit,
     onToggleStrictOffline: (Boolean) -> Unit,
     onToggleDynamicLoudness: (Boolean) -> Unit,
+    onToggleAutoVoiceClear: (Boolean) -> Unit,
     onRefreshBluetooth: () -> Unit,
     onSelectPreset: (Long?) -> Unit,
     onBandChanged: (Int, Float) -> Unit,
@@ -97,6 +99,8 @@ fun StudioTabContent(
     onMomentaryBypassChanged: (Boolean) -> Unit,
     onExtraBassChanged: (Float) -> Unit,
     onExtraBassChangeFinished: (Float) -> Unit,
+    onStereoWidthChanged: (Float) -> Unit,
+    onStereoWidthChangeFinished: (Float) -> Unit,
     onRequestAudioPermission: () -> Unit,
     onResetFlat: () -> Unit,
     onOpenSavePresetDialog: () -> Unit,
@@ -129,7 +133,7 @@ fun StudioTabContent(
             }
         }
 
-        // 2. Strict Offline & Fletcher-Munson Adaptive Loudness Quick Switches
+        // 2. Strict Offline, Fletcher-Munson Loudness & Automatic Voice Clear Quick Switches
         item(key = "studio_quick_toggles", contentType = "quick_toggles") {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 StrictOfflineToggleCard(
@@ -142,6 +146,12 @@ fun StudioTabContent(
                     volumePercent = uiState.dspTelemetry.volumePercent,
                     loudnessBoostDb = uiState.dspTelemetry.loudnessBoostDb,
                     onToggle = onToggleDynamicLoudness
+                )
+                AutoVoiceClearToggleCard(
+                    enabled = uiState.settings.autoVoiceClearModeEnabled,
+                    isVoiceOverrideActive = uiState.liveState.isAutoVoiceClearActive,
+                    assignedBluetoothProfileName = uiState.liveState.activeHardwareProfile?.name ?: "Perfil Bluetooth",
+                    onToggle = onToggleAutoVoiceClear
                 )
             }
         }
@@ -201,6 +211,9 @@ fun StudioTabContent(
                 spectrumFlow = spectrumFlow,
                 limiterEnabled = uiState.settings.limiterEnabled,
                 extraBassDb = uiState.settings.extraBassDb,
+                stereoWidthPercent = uiState.settings.stereoWidthPercent,
+                smartStereoEnabled = uiState.settings.smartStereoEnabled,
+                isVoiceClearActive = uiState.liveState.isAutoVoiceClearActive,
                 onBandChanged = onBandChanged,
                 onBandChangeFinished = onBandChangeFinished,
                 onSubBassKnobChanged = onSubBassKnobChanged,
@@ -209,6 +222,8 @@ fun StudioTabContent(
                 onMomentaryBypassChanged = onMomentaryBypassChanged,
                 onExtraBassChanged = onExtraBassChanged,
                 onExtraBassChangeFinished = onExtraBassChangeFinished,
+                onStereoWidthChanged = onStereoWidthChanged,
+                onStereoWidthChangeFinished = onStereoWidthChangeFinished,
                 onRequestAudioPermission = onRequestAudioPermission,
                 onResetFlat = onResetFlat,
                 onSavePresetClick = onOpenSavePresetDialog
@@ -772,7 +787,7 @@ private fun AdaptiveLoudnessToggleCard(
                     text = if (enabled) {
                         String.format(
                             java.util.Locale.US,
-                            "Vol. %d%% · 31/62 Hz: %+.1f dB (+4 dB <35%% · protege >75%%)",
+                            "Vol. %d%% · 31/62 Hz: %+.1f dB (+4.5 dB <40%% · 0 dB >75%%)",
                             volumePercent,
                             loudnessBoostDb
                         )
@@ -791,6 +806,89 @@ private fun AdaptiveLoudnessToggleCard(
                     checkedTrackColor = MaterialTheme.colorScheme.secondary
                 ),
                 modifier = Modifier.testTag("studio_loudness_switch")
+            )
+        }
+    }
+}
+
+@Composable
+private fun AutoVoiceClearToggleCard(
+    enabled: Boolean,
+    isVoiceOverrideActive: Boolean,
+    assignedBluetoothProfileName: String,
+    onToggle: (Boolean) -> Unit
+) {
+    val activeAccent = if (isVoiceOverrideActive) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.secondary
+    }
+
+    Surface(
+        color = when {
+            isVoiceOverrideActive -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.50f)
+            enabled -> MaterialTheme.colorScheme.surfaceContainerLow
+            else -> MaterialTheme.colorScheme.surface
+        },
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                when {
+                    isVoiceOverrideActive -> MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+                    enabled -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
+                    else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                },
+                MaterialTheme.shapes.medium
+            )
+            .clickable { onToggle(!enabled) }
+            .testTag("studio_auto_voice_clear_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.RecordVoiceOver,
+                contentDescription = null,
+                tint = if (enabled) activeAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(22.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "🎙️ Modo Voz Clara Automático",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = when {
+                        isVoiceOverrideActive ->
+                            "ACTIVO AHORA · Podcast/voz detectado (volverá a $assignedBluetoothProfileName con música)"
+                        enabled ->
+                            "Detecta podcasts y videos hablados vía MediaSession y restaura $assignedBluetoothProfileName al volver a música"
+                        else ->
+                            "Desactivado · Mantener ecualización musical en todo momento"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isVoiceOverrideActive) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = onToggle,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                    checkedTrackColor = activeAccent
+                ),
+                modifier = Modifier.testTag("studio_auto_voice_clear_switch")
             )
         }
     }
