@@ -60,13 +60,17 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -90,6 +94,7 @@ import com.example.data.local.EqPresetEntity
 import com.example.data.local.HardwareProfileEntity
 import com.example.data.model.DecisionSource
 import com.example.data.model.HardwareProfileIds
+import com.example.dsp.AudioDspManager
 import com.example.dsp.AudioTransportType
 import com.example.dsp.BassToneCalibrator
 import com.example.dsp.SpectrumMeterState
@@ -100,6 +105,7 @@ import com.example.ui.components.bassReactiveAccentColor
 import com.example.ui.components.computeBassIntensity
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
+import kotlin.math.abs
 
 @Composable
 fun StudioTabContent(
@@ -128,6 +134,9 @@ fun StudioTabContent(
     onExtraBassChangeFinished: (Float) -> Unit,
     onStereoWidthChanged: (Float) -> Unit,
     onStereoWidthChangeFinished: (Float) -> Unit,
+    onStereoBalanceChanged: (Float) -> Unit,
+    onStereoBalanceChangeFinished: (Float) -> Unit,
+    onResetStereoBalance: () -> Unit,
     onRequestAudioPermission: () -> Unit,
     onResetFlat: () -> Unit,
     onOpenSavePresetDialog: () -> Unit,
@@ -268,6 +277,17 @@ fun StudioTabContent(
                 onRequestAudioPermission = onRequestAudioPermission,
                 onResetFlat = onResetFlat,
                 onSavePresetClick = onOpenSavePresetDialog
+            )
+        }
+
+        // 5a. Audiophile Left / Right Stereo Balance (-3.0 dB to +3.0 dB in 0.2 dB steps, saved per Bluetooth profile)
+        item(key = "studio_lr_balance", contentType = "lr_balance_card") {
+            StereoBalanceCalibrationCard(
+                balanceDb = uiState.liveState.activeHardwareProfile?.balanceDb ?: uiState.dspTelemetry.balanceDb,
+                activeProfileName = uiState.liveState.activeHardwareProfile?.name ?: uiState.liveState.connectedDevice.deviceName,
+                onBalanceChanged = onStereoBalanceChanged,
+                onBalanceChangeFinished = onStereoBalanceChangeFinished,
+                onResetBalance = onResetStereoBalance
             )
         }
 
@@ -474,6 +494,24 @@ private fun ImmersiveNowPlayingCard(
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
+                        }
+
+                        if (live.isSmartBatteryEcoActive) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier.testTag("studio_battery_eco_pill")
+                            ) {
+                                Text(
+                                    text = "🌿 ECO ${live.batteryPercent}%",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
                         }
                     }
 
@@ -706,13 +744,51 @@ private fun ImmersiveNowPlayingCard(
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                Text(
-                                    text = outputModeLabel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.secondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = outputModeLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    val codecLabel = live.connectedDevice.activeCodecLabel
+                                    if (live.connectedDevice.isBluetooth && !codecLabel.isNullOrBlank()) {
+                                        val isHiResCodec = codecLabel.equals("LDAC", ignoreCase = true) ||
+                                            codecLabel.contains("HD", ignoreCase = true) ||
+                                            codecLabel.equals("LC3", ignoreCase = true) ||
+                                            codecLabel.contains("LHDC", ignoreCase = true)
+                                        val codecBg = if (isHiResCodec) {
+                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+                                        } else {
+                                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f)
+                                        }
+                                        val codecFg = if (isHiResCodec) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.secondary
+                                        }
+                                        Surface(
+                                            color = codecBg,
+                                            shape = RoundedCornerShape(6.dp),
+                                            modifier = Modifier.testTag("bluetooth_codec_badge")
+                                        ) {
+                                            Text(
+                                                text = codecLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = codecFg,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
                                 Text(
                                     text = live.connectedDevice.deviceName,
                                     style = MaterialTheme.typography.titleSmall,
@@ -720,6 +796,16 @@ private fun ImmersiveNowPlayingCard(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (!live.lastRestoredBtVolumeNote.isNullOrBlank() && live.connectedDevice.isBluetooth) {
+                                    Text(
+                                        text = live.lastRestoredBtVolumeNote,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.testTag("bt_restored_volume_note")
+                                    )
+                                }
                             }
                             IconButton(
                                 onClick = onRefreshBluetooth,
@@ -752,6 +838,46 @@ private fun ImmersiveNowPlayingCard(
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
                                     softWrap = false
+                                )
+                            }
+                        }
+                    }
+
+                    // Discreet warning strip if competing system audio enhancers (Dolby/Dirac/SoundAlive/etc.) are detected
+                    if (live.detectedSystemAudioEffects.isNotEmpty()) {
+                        val effectsSummary = live.detectedSystemAudioEffects.joinToString(", ")
+                        Surface(
+                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.34f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f),
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .testTag("duplicate_audio_effects_notice")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = "Aviso de efectos de audio del sistema",
+                                    tint = MaterialTheme.colorScheme.tertiary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "Efecto del sistema detectado ($effectsSummary): desactívalo en Ajustes de sonido para evitar ganancia doble sobre BassAI EQ.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
                                 )
                             }
                         }
@@ -1348,6 +1474,182 @@ private fun SubsonicFilter25HzToggleCard(
                 ),
                 modifier = Modifier.testTag("studio_subsonic_25hz_switch")
             )
+        }
+    }
+}
+
+/**
+ * Audiophile Left / Right Stereo Balance card (-3.0 dB to +3.0 dB in 0.2 dB steps)
+ * with 1-tap 0.0 dB Center button, persisted per Bluetooth / hardware profile in Room.
+ */
+@Composable
+private fun StereoBalanceCalibrationCard(
+    balanceDb: Float,
+    activeProfileName: String,
+    onBalanceChanged: (Float) -> Unit,
+    onBalanceChangeFinished: (Float) -> Unit,
+    onResetBalance: () -> Unit
+) {
+    var localBalance by remember { mutableFloatStateOf(AudioDspManager.snapBalanceDb(balanceDb)) }
+    var isDragging by remember { mutableStateOf(false) }
+
+    LaunchedEffect(balanceDb) {
+        if (!isDragging) {
+            localBalance = AudioDspManager.snapBalanceDb(balanceDb)
+        }
+    }
+
+    val isCentered = abs(localBalance) < 0.05f
+    val accent = if (isCentered) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+    val readoutText = when {
+        isCentered -> "Centrado · 0.0 dB"
+        localBalance < 0f -> String.format(Locale.US, "L +%.1f dB", abs(localBalance))
+        else -> String.format(Locale.US, "R +%.1f dB", localBalance)
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.large,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                accent.copy(alpha = if (isCentered) 0.35f else 0.65f),
+                MaterialTheme.shapes.large
+            )
+            .testTag("stereo_balance_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Balance Estéreo (L / R)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Guardado en: $activeProfileName · Pasos de 0.2 dB",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = {
+                        localBalance = 0f
+                        onResetBalance()
+                    },
+                    enabled = !isCentered,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .wrapContentWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("reset_balance_button")
+                ) {
+                    Text(
+                        text = "Centrar 0.0 dB",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "L ◀",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = if (localBalance < -0.05f) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                Slider(
+                    value = localBalance,
+                    onValueChange = { raw ->
+                        isDragging = true
+                        val snapped = AudioDspManager.snapBalanceDb(raw)
+                        localBalance = snapped
+                        onBalanceChanged(snapped)
+                    },
+                    onValueChangeFinished = {
+                        isDragging = false
+                        val snapped = AudioDspManager.snapBalanceDb(localBalance)
+                        localBalance = snapped
+                        onBalanceChangeFinished(snapped)
+                    },
+                    valueRange = AudioDspManager.BALANCE_MIN_DB..AudioDspManager.BALANCE_MAX_DB,
+                    steps = 29, // Exact 0.2 dB increments from -3.0 dB to +3.0 dB (31 ticks)
+                    colors = SliderDefaults.colors(
+                        thumbColor = accent,
+                        activeTrackColor = accent,
+                        inactiveTrackColor = MaterialTheme.colorScheme.outline
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("stereo_balance_slider")
+                )
+                Text(
+                    text = "▶ R",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = if (localBalance > 0.05f) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "-3.0 dB",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Surface(
+                    color = accent.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = readoutText,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = accent,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                    )
+                }
+                Text(
+                    text = "+3.0 dB",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }

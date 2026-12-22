@@ -63,7 +63,8 @@ data class DspTargetProfile(
     val appGainOffsetDb: Float = 0f,
     val loudnessBoost31HzDb: Float = 0f,
     val loudnessBoost62HzDb: Float = 0f,
-    val volumePercent: Int = 50
+    val volumePercent: Int = 50,
+    val balanceDb: Float = 0f // -3.0 dB (Left) .. +3.0 dB (Right) in 0.2 dB steps
 )
 
 data class DspTelemetry(
@@ -74,6 +75,7 @@ data class DspTelemetry(
     val isGlobalSession: Boolean = false,
     val appliedBandsDb: List<Float> = List(10) { 0f },
     val inputGainDb: Float = 0f,
+    val balanceDb: Float = 0f,
     val activeAppGainOffsetDb: Float = 0f,
     val smartStereoActive: Boolean = false,
     val stereoWidthPercent: Int = 50,
@@ -101,6 +103,7 @@ class AudioDspManager {
 
     private var currentBands = FloatArray(10) { 0f }
     private var currentInputGainDb = 0f
+    private var currentBalanceDb = 0f
     private var currentMbcPostGainDb = 0f
 
     // Pre-allocated reusable EqBand handles for zero-glitch live slider updates
@@ -303,14 +306,19 @@ class AudioDspManager {
         val basePreAmpFloor = min(min(autoPreAmp, hardwarePreAmp), target.preAmpOffsetDb)
         val targetInputGain = (basePreAmpFloor + target.appGainOffsetDb).coerceIn(-18.0f, 4.0f)
 
+        val snappedBalance = snapBalanceDb(target.balanceDb)
+        val (leftInputGain, rightInputGain) = computeChannelInputGains(targetInputGain, snappedBalance)
+
         synchronized(lock) {
             System.arraycopy(scratchCombinedBands, 0, currentBands, 0, 10)
             currentInputGainDb = targetInputGain
+            currentBalanceDb = snappedBalance
 
             val dp = dynamicsProcessing
             if (dp != null) {
                 try {
-                    dp.setInputGainAllChannelsTo(targetInputGain)
+                    dp.setInputGainbyChannel(0, leftInputGain)
+                    dp.setInputGainbyChannel(1, rightInputGain)
                     reusableSubsonic25HzBand.gain = if (target.subsonicFilter25HzEnabled) SUBSONIC_CUT_GAIN_DB else 0f
                     dp.setPreEqBandAllChannelsTo(0, reusableSubsonic25HzBand)
                     for (bandIdx in changedIndices) {
@@ -343,12 +351,37 @@ class AudioDspManager {
             isMomentaryBypassed = isMomentaryBypassFlag,
             appliedBandsDb = currentBands.toList(),
             inputGainDb = targetInputGain,
+            balanceDb = snappedBalance,
             activeAppGainOffsetDb = target.appGainOffsetDb,
             subsonicFilter25HzActive = target.subsonicFilter25HzEnabled,
             loudnessBoostDb = effectiveLoudnessDisplay,
             volumePercent = target.volumePercent,
             isTransitioning = false
         )
+    }
+
+    /**
+     * Zero-glitch fast path for fine Left/Right stereo balance (-3.0 dB .. +3.0 dB in 0.2 dB steps).
+     * Applies independent attenuation via [DynamicsProcessing.setInputGainbyChannel] on channel 0 (L)
+     * and channel 1 (R) so Auto-Headroom is never exceeded on either channel.
+     */
+    fun updateBalanceFast(balanceDb: Float) {
+        val snapped = snapBalanceDb(balanceDb)
+        lastTarget = lastTarget?.copy(balanceDb = snapped)
+        synchronized(lock) {
+            currentBalanceDb = snapped
+            val dp = dynamicsProcessing
+            if (dp != null) {
+                try {
+                    val (leftGain, rightGain) = computeChannelInputGains(currentInputGainDb, snapped)
+                    dp.setInputGainbyChannel(0, leftGain)
+                    dp.setInputGainbyChannel(1, rightGain)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Failed fast L/R balance update: ${t.message}")
+                }
+            }
+        }
+        _telemetry.value = _telemetry.value.copy(balanceDb = snapped)
     }
 
     /**
@@ -494,15 +527,19 @@ class AudioDspManager {
             target.loudnessBoost31HzDb
         }
 
+        val targetBalanceDb = snapBalanceDb(target.balanceDb)
+
         transitionJob?.cancel()
 
         if (!smoothTransition) {
             currentBands = combinedBands.copyOf()
             currentInputGainDb = targetInputGain
+            currentBalanceDb = targetBalanceDb
             currentMbcPostGainDb = targetMbcPostGain
             pushParametersToHardware(
                 bands = currentBands,
                 inputGainDb = currentInputGainDb,
+                balanceDb = currentBalanceDb,
                 subsonicFilter25HzEnabled = target.subsonicFilter25HzEnabled,
                 mbcEnabled = mbcActive,
                 mbcThresholdDb = mbcThreshold,
@@ -517,6 +554,7 @@ class AudioDspManager {
                 isMomentaryBypassed = isMomentaryBypassFlag,
                 appliedBandsDb = currentBands.toList(),
                 inputGainDb = currentInputGainDb,
+                balanceDb = currentBalanceDb,
                 activeAppGainOffsetDb = target.appGainOffsetDb,
                 smartStereoActive = smartStereoActive,
                 stereoWidthPercent = (clampedStereoWidth * 100f).toInt().coerceIn(0, 100),
@@ -541,6 +579,7 @@ class AudioDspManager {
         } else {
             currentInputGainDb
         }
+        val startBalance = if (fadeInFromMuted) targetBalanceDb else currentBalanceDb
         val startMbcGain = if (fadeInFromMuted) 0f else currentMbcPostGainDb
 
         val safeDurationMs = transitionDurationMs.coerceIn(120L, 1_500L)
@@ -555,6 +594,7 @@ class AudioDspManager {
                 pushParametersToHardware(
                     bands = startBands,
                     inputGainDb = startInputGain,
+                    balanceDb = startBalance,
                     subsonicFilter25HzEnabled = target.subsonicFilter25HzEnabled,
                     mbcEnabled = mbcActive,
                     mbcThresholdDb = mbcThreshold,
@@ -575,15 +615,18 @@ class AudioDspManager {
                     startBands[idx] + (combinedBands[idx] - startBands[idx]) * eased
                 }
                 val interpInputGain = startInputGain + (targetInputGain - startInputGain) * eased
+                val interpBalance = startBalance + (targetBalanceDb - startBalance) * eased
                 val interpMbcGain = startMbcGain + (targetMbcPostGain - startMbcGain) * eased
 
                 currentBands = interpBands
                 currentInputGainDb = interpInputGain
+                currentBalanceDb = interpBalance
                 currentMbcPostGainDb = interpMbcGain
 
                 pushParametersToHardware(
                     bands = interpBands,
                     inputGainDb = interpInputGain,
+                    balanceDb = interpBalance,
                     subsonicFilter25HzEnabled = target.subsonicFilter25HzEnabled,
                     mbcEnabled = mbcActive,
                     mbcThresholdDb = mbcThreshold,
@@ -599,6 +642,7 @@ class AudioDspManager {
                     isMomentaryBypassed = isMomentaryBypassFlag,
                     appliedBandsDb = interpBands.toList(),
                     inputGainDb = interpInputGain,
+                    balanceDb = targetBalanceDb,
                     activeAppGainOffsetDb = target.appGainOffsetDb,
                     smartStereoActive = smartStereoActive,
                     stereoWidthPercent = (clampedStereoWidth * 100f).toInt().coerceIn(0, 100),
@@ -724,9 +768,23 @@ class AudioDspManager {
         return postEq
     }
 
+    private fun computeChannelInputGains(
+        baseInputGainDb: Float,
+        balanceDb: Float
+    ): Pair<Float, Float> {
+        val clamped = balanceDb.coerceIn(BALANCE_MIN_DB, BALANCE_MAX_DB)
+        // Attenuate the opposite channel so neither L nor R ever exceeds the Auto-Headroom ceiling:
+        // balanceDb < 0 -> Left dominates (Right attenuated by |balanceDb|)
+        // balanceDb > 0 -> Right dominates (Left attenuated by balanceDb)
+        val leftGain = (baseInputGainDb - clamped.coerceAtLeast(0f)).coerceIn(-24.0f, 4.0f)
+        val rightGain = (baseInputGainDb + clamped.coerceAtMost(0f)).coerceIn(-24.0f, 4.0f)
+        return leftGain to rightGain
+    }
+
     private fun pushParametersToHardware(
         bands: FloatArray,
         inputGainDb: Float,
+        balanceDb: Float,
         subsonicFilter25HzEnabled: Boolean,
         mbcEnabled: Boolean,
         mbcThresholdDb: Float,
@@ -739,9 +797,10 @@ class AudioDspManager {
         synchronized(lock) {
             val dp = dynamicsProcessing ?: return
             try {
-                // Identical input gain on L & R to keep low-end phase & center image intact
-                dp.setInputGainbyChannel(0, inputGainDb)
-                dp.setInputGainbyChannel(1, inputGainDb)
+                // Independent Left (ch 0) & Right (ch 1) input gain with fine audiophile L/R balance
+                val (leftGain, rightGain) = computeChannelInputGains(inputGainDb, balanceDb)
+                dp.setInputGainbyChannel(0, leftGain)
+                dp.setInputGainbyChannel(1, rightGain)
 
                 val preEqLeft = DynamicsProcessing.Eq(true, true, 11)
                 val preEqRight = DynamicsProcessing.Eq(true, true, 11)
@@ -855,6 +914,16 @@ class AudioDspManager {
         const val LIMITER_RELEASE_MS: Float = 60.0f
         const val DEFAULT_TRANSITION_MS: Long = 1_000L
         const val BLUETOOTH_FADE_IN_MS: Long = 300L
+        const val BALANCE_MIN_DB: Float = -3.0f
+        const val BALANCE_MAX_DB: Float = 3.0f
+        const val BALANCE_STEP_DB: Float = 0.2f
+
+        fun snapBalanceDb(value: Float): Float {
+            val clamped = value.coerceIn(BALANCE_MIN_DB, BALANCE_MAX_DB)
+            val steps = kotlin.math.round(clamped / BALANCE_STEP_DB).toInt()
+            val snapped = steps * BALANCE_STEP_DB
+            return if (kotlin.math.abs(snapped) < 0.05f) 0f else snapped
+        }
 
         val FACTORY_LIBERTY_4_NC = FactoryHardwareProfile(
             id = HardwareProfileIds.SOUNDCORE_LIBERTY_4_NC,

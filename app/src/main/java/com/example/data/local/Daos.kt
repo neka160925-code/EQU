@@ -101,6 +101,9 @@ interface HardwareProfileDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(profiles: List<HardwareProfileEntity>)
 
+    @Query("UPDATE hardware_profiles SET balanceDb = :balanceDb WHERE id = :id")
+    suspend fun updateBalanceDb(id: String, balanceDb: Float)
+
     @Query("DELETE FROM hardware_profiles WHERE id = :id")
     suspend fun deleteById(id: String)
 }

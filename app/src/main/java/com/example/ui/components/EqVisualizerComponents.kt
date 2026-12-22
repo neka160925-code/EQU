@@ -5,11 +5,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitDragOrCancellation
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,6 +29,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Save
@@ -51,6 +51,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,6 +69,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -85,6 +87,7 @@ import com.example.dsp.SpectrumMeterState
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -201,8 +204,25 @@ private fun RtaStatusOverlay(
     val spectrumState = spectrumFlow.collectAsStateWithLifecycle()
     val hasPermission by remember { derivedStateOf { spectrumState.value.hasAudioPermission } }
     val isActive by remember { derivedStateOf { spectrumState.value.isVisualizerActive } }
+    val isBatteryEcoPaused by remember { derivedStateOf { spectrumState.value.isBatteryEcoPaused } }
 
-    if (!hasPermission) {
+    if (isBatteryEcoPaused) {
+        Surface(
+            color = primaryColor.copy(alpha = 0.16f),
+            shape = RoundedCornerShape(8.dp),
+            modifier = modifier
+                .border(1.dp, primaryColor.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                .testTag("rta_battery_eco_badge")
+        ) {
+            Text(
+                text = "🌿 AHORRO <20% · RTA PAUSADO",
+                style = MaterialTheme.typography.labelSmall,
+                color = primaryColor,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+            )
+        }
+    } else if (!hasPermission) {
         Surface(
             color = secondaryColor.copy(alpha = 0.18f),
             shape = RoundedCornerShape(8.dp),
@@ -664,6 +684,7 @@ fun LimiterGainReductionLedBar(
     val spectrumState = spectrumFlow.collectAsStateWithLifecycle()
     val hasAudioPermission by remember { derivedStateOf { spectrumState.value.hasAudioPermission } }
     val isVisualizerActive by remember { derivedStateOf { spectrumState.value.isVisualizerActive } }
+    val isBatteryEcoPaused by remember { derivedStateOf { spectrumState.value.isBatteryEcoPaused } }
     val limiterZone by remember { derivedStateOf { spectrumState.value.limiterZone } }
 
     val safeColor = MaterialTheme.colorScheme.primary
@@ -674,6 +695,7 @@ fun LimiterGainReductionLedBar(
 
     val statusColor by animateColorAsState(
         targetValue = when {
+            isBatteryEcoPaused -> safeColor
             !hasAudioPermission || !isVisualizerActive -> mutedColor
             limiterZone == LimiterLedZone.CLIP_WARNING -> clipColor
             limiterZone == LimiterLedZone.LIMITING -> warnColor
@@ -684,6 +706,7 @@ fun LimiterGainReductionLedBar(
     )
 
     val statusLabel = when {
+        isBatteryEcoPaused -> "🌿 AHORRO <20% · SOLO DSP"
         !hasAudioPermission -> "REQUIERE PERMISO"
         !isVisualizerActive -> "SIN SEÑAL"
         limiterZone == LimiterLedZone.CLIP_WARNING ->
@@ -803,14 +826,16 @@ fun LimiterGainReductionLedBar(
 
 /**
  * Custom hardware-style rotary knob with 270-degree luminous progress arc,
- * machined OLED metallic dial, smooth vertical drag (no pointerInput restarts mid-drag),
- * and double-tap reset to 0 dB.
+ * machined OLED metallic dial, scroll-safe deliberate gesture activation
+ * (immediate horizontal drag OR ~120 ms hold so vertical LazyColumn scroll is never hijacked),
+ * lock support, and double-tap reset to 0 dB.
  */
 @Composable
 fun RotaryHardwareKnob(
     label: String,
     subLabel: String,
     valueDb: Float,
+    isLocked: Boolean = false,
     valueRange: ClosedFloatingPointRange<Float> = -6f..12f,
     onValueChange: (Float) -> Unit,
     onValueChangeFinished: () -> Unit = {},
@@ -821,6 +846,7 @@ fun RotaryHardwareKnob(
     val latestValueDb by rememberUpdatedState(valueDb)
     val latestOnValueChange by rememberUpdatedState(onValueChange)
     val latestOnFinished by rememberUpdatedState(onValueChangeFinished)
+    var isActivelyDragging by remember { mutableStateOf(false) }
 
     val normalized = ((valueDb - valueRange.start) / (valueRange.endInclusive - valueRange.start))
         .coerceIn(0f, 1f)
@@ -831,6 +857,84 @@ fun RotaryHardwareKnob(
     val dialInner = MaterialTheme.colorScheme.surfaceContainerLowest
     val tickColor = MaterialTheme.colorScheme.outline
 
+    val knobGestureModifier = if (isLocked) {
+        Modifier
+    } else {
+        Modifier.pointerInput(valueRange) {
+            var lastTapTimeMs = 0L
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val pointerId = down.id
+                val startPos = down.position
+                val touchSlop = viewConfiguration.touchSlop
+                var cancelledByScrollOrUp = false
+                var engagedByHorizontal = false
+                var currentVal = latestValueDb
+
+                // Allow immediate horizontal drag OR ~120 ms hold; quick vertical swipes yield to LazyColumn scroll
+                withTimeoutOrNull(120L) {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        if (!change.pressed) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastTapTimeMs <= 320L) {
+                                lastTapTimeMs = 0L
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                latestOnValueChange(0f)
+                                latestOnFinished()
+                            } else {
+                                lastTapTimeMs = now
+                            }
+                            cancelledByScrollOrUp = true
+                            break
+                        }
+                        val dx = change.position.x - startPos.x
+                        val dy = change.position.y - startPos.y
+                        if (abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.2f) {
+                            engagedByHorizontal = true
+                            val delta = change.positionChange()
+                            change.consume()
+                            val deltaDb = (delta.x - delta.y) * 0.08f
+                            currentVal = (currentVal + deltaDb).coerceIn(valueRange.start, valueRange.endInclusive)
+                            latestOnValueChange(currentVal)
+                            break
+                        }
+                        if (abs(dy) > touchSlop && abs(dy) >= abs(dx)) {
+                            // Vertical scroll intent -> do NOT consume, yield to parent LazyColumn
+                            cancelledByScrollOrUp = true
+                            break
+                        }
+                    }
+                }
+
+                if (cancelledByScrollOrUp) return@awaitEachGesture
+
+                isActivelyDragging = true
+                if (!engagedByHorizontal) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+                try {
+                    var activeId = pointerId
+                    while (true) {
+                        val dragChange = awaitDragOrCancellation(activeId) ?: break
+                        val delta = dragChange.positionChange()
+                        dragChange.consume()
+                        activeId = dragChange.id
+                        // Natural intuitive direction: right (+x) or up (-y) increases dB clockwise;
+                        // left (-x) or down (+y) decreases dB counter-clockwise.
+                        val deltaDb = (delta.x - delta.y) * 0.08f
+                        currentVal = (currentVal + deltaDb).coerceIn(valueRange.start, valueRange.endInclusive)
+                        latestOnValueChange(currentVal)
+                    }
+                } finally {
+                    isActivelyDragging = false
+                    latestOnFinished()
+                }
+            }
+        }
+    }
+
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -840,42 +944,17 @@ fun RotaryHardwareKnob(
             modifier = Modifier
                 .size(110.dp)
                 .then(if (testTag.isNotEmpty()) Modifier.testTag(testTag) else Modifier)
-                .pointerInput(valueRange) {
-                    detectTapGestures(
-                        onDoubleTap = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            latestOnValueChange(0f)
-                            latestOnFinished()
-                        }
-                    )
-                }
-                .pointerInput(valueRange) {
-                    var currentVal = latestValueDb
-                    detectDragGestures(
-                        onDragStart = {
-                            currentVal = latestValueDb
-                        },
-                        onDragEnd = {
-                            latestOnFinished()
-                        },
-                        onDragCancel = {
-                            latestOnFinished()
-                        }
-                    ) { change, dragAmount ->
-                        change.consume()
-                        // Natural intuitive direction: right (+x) or up (-y) increases dB clockwise;
-                        // left (-x) or down (+y) decreases dB counter-clockwise.
-                        val deltaDb = (dragAmount.x - dragAmount.y) * 0.08f
-                        currentVal = (currentVal + deltaDb).coerceIn(valueRange.start, valueRange.endInclusive)
-                        latestOnValueChange(currentVal)
-                    }
-                },
+                .then(knobGestureModifier),
             contentAlignment = Alignment.Center
         ) {
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer {}
+                    .graphicsLayer {
+                        alpha = if (isLocked) 0.78f else 1f
+                        scaleX = if (isActivelyDragging) 1.04f else 1f
+                        scaleY = if (isActivelyDragging) 1.04f else 1f
+                    }
             ) {
                 val center = Offset(size.width / 2f, size.height / 2f)
                 val outerRadius = (size.minDimension / 2f) - 6.dp.toPx()
@@ -1222,6 +1301,9 @@ fun TenBandEqualizerDeck(
         }
     }
 
+    // Lock toggle prevents accidental EQ band / knob edits while scrolling Studio
+    var isControlsLocked by rememberSaveable { mutableStateOf(false) }
+
     Surface(
         color = MaterialTheme.colorScheme.surface,
         shape = MaterialTheme.shapes.large,
@@ -1349,6 +1431,88 @@ fun TenBandEqualizerDeck(
                 onBypassChanged = onMomentaryBypassChanged
             )
 
+            // Scroll-Safe Controls Lock Bar (🔒 Bloqueado para Scroll / 🔓 Editar EQ)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = if (isControlsLocked) {
+                            "Perillas y 10 Bandas bloqueadas"
+                        } else {
+                            "Perillas y 10 Bandas (Scroll seguro)"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = if (isControlsLocked) {
+                            "Desliza la pantalla libremente sin mover ningún dB"
+                        } else {
+                            "Mantén 120 ms en una banda (o arrastra horizontal en perillas) para ajustar"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                val lockChipBg = if (isControlsLocked) {
+                    MaterialTheme.colorScheme.tertiaryContainer
+                } else {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                }
+                val lockChipContent = if (isControlsLocked) {
+                    MaterialTheme.colorScheme.tertiary
+                } else {
+                    MaterialTheme.colorScheme.primary
+                }
+                Surface(
+                    color = lockChipBg,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .wrapContentWidth()
+                        .heightIn(min = 48.dp)
+                        .border(1.dp, lockChipContent.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { isControlsLocked = !isControlsLocked }
+                        .testTag("eq_controls_lock_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isControlsLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                            contentDescription = if (isControlsLocked) {
+                                "Controles bloqueados para scroll, toca para editar EQ"
+                            } else {
+                                "Edición de EQ activa, toca para bloquear controles"
+                            },
+                            tint = lockChipContent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (isControlsLocked) "🔒 Bloqueado" else "🔓 Editar EQ",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = lockChipContent,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+
             // Hardware Rotary Knobs Deck: Sub-Bass (31-62Hz) & Punch (125Hz)
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainerLowest,
@@ -1357,7 +1521,11 @@ fun TenBandEqualizerDeck(
                     .fillMaxWidth()
                     .border(
                         1.dp,
-                        MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                        if (isControlsLocked) {
+                            MaterialTheme.colorScheme.tertiary.copy(alpha = 0.42f)
+                        } else {
+                            MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                        },
                         RoundedCornerShape(16.dp)
                     )
             ) {
@@ -1372,6 +1540,7 @@ fun TenBandEqualizerDeck(
                         label = "Sub-Bass",
                         subLabel = "31 – 62 Hz",
                         valueDb = userBandsDb.getOrElse(0) { 0f },
+                        isLocked = isControlsLocked,
                         onValueChange = onSubBassKnobChanged,
                         onValueChangeFinished = onKnobChangeFinished,
                         testTag = "knob_subbass"
@@ -1380,6 +1549,7 @@ fun TenBandEqualizerDeck(
                         label = "Punch",
                         subLabel = "125 Hz",
                         valueDb = userBandsDb.getOrElse(2) { 0f },
+                        isLocked = isControlsLocked,
                         onValueChange = onPunchKnobChanged,
                         onValueChangeFinished = onKnobChangeFinished,
                         testTag = "knob_punch"
@@ -1430,7 +1600,7 @@ fun TenBandEqualizerDeck(
                 )
             }
 
-            // Interactive 10-Band Vertical Faders
+            // Interactive 10-Band Vertical Faders (Scroll-Safe 120ms deliberate hold + Lockable)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1445,6 +1615,7 @@ fun TenBandEqualizerDeck(
                         gainDb = gainDb,
                         isBassBand = index <= 2,
                         bassAccent = dynamicBorder,
+                        isLocked = isControlsLocked,
                         onGainChange = { newVal -> onBandChanged(index, newVal) },
                         onGainChangeFinished = onBandChangeFinished,
                         modifier = Modifier
@@ -1599,15 +1770,73 @@ private fun VerticalEqBandFader(
     gainDb: Float,
     isBassBand: Boolean,
     bassAccent: Color,
+    isLocked: Boolean = false,
     onGainChange: (Float) -> Unit,
     onGainChangeFinished: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val haptic = LocalHapticFeedback.current
     val activeColor = if (isBassBand) bassAccent else MaterialTheme.colorScheme.secondary
     val trackBg = MaterialTheme.colorScheme.surfaceContainerHighest
     var trackHeightPx by remember { mutableFloatStateOf(1f) }
+    var isActivelyDragging by remember { mutableStateOf(false) }
     val latestOnGainChange by rememberUpdatedState(onGainChange)
     val latestOnFinished by rememberUpdatedState(onGainChangeFinished)
+
+    val faderGestureModifier = if (isLocked) {
+        Modifier
+    } else {
+        Modifier.pointerInput(Unit) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val pointerId = down.id
+                val startPos = down.position
+                val touchSlop = viewConfiguration.touchSlop
+                var cancelledByScrollOrUp = false
+
+                // Require ~120 ms steady press before engaging vertical band adjustment so fast
+                // vertical scrolling always moves the parent LazyColumn cleanly without accidental edits.
+                withTimeoutOrNull(120L) {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        if (!change.pressed) {
+                            cancelledByScrollOrUp = true
+                            break
+                        }
+                        val dist = (change.position - startPos).getDistance()
+                        if (dist > touchSlop) {
+                            // User is scrolling -> do NOT consume, yield to LazyColumn
+                            cancelledByScrollOrUp = true
+                            break
+                        }
+                    }
+                }
+
+                if (cancelledByScrollOrUp) return@awaitEachGesture
+
+                isActivelyDragging = true
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                try {
+                    val initialRatio = 1f - (startPos.y / trackHeightPx).coerceIn(0f, 1f)
+                    latestOnGainChange(((initialRatio * 24f) - 12f).coerceIn(-12f, 12f))
+
+                    var activeId = pointerId
+                    while (true) {
+                        val dragChange = awaitDragOrCancellation(activeId) ?: break
+                        dragChange.consume()
+                        activeId = dragChange.id
+                        val ratio = 1f - (dragChange.position.y / trackHeightPx).coerceIn(0f, 1f)
+                        val db = ((ratio * 24f) - 12f).coerceIn(-12f, 12f)
+                        latestOnGainChange(db)
+                    }
+                } finally {
+                    isActivelyDragging = false
+                    latestOnFinished()
+                }
+            }
+        }
+    }
 
     Column(
         modifier = modifier,
@@ -1617,7 +1846,12 @@ private fun VerticalEqBandFader(
         Text(
             text = String.format(Locale.US, "%+.0f", gainDb),
             style = MaterialTheme.typography.labelSmall,
-            color = if (gainDb >= 0.5f) activeColor else MaterialTheme.colorScheme.onSurfaceVariant,
+            fontWeight = if (isActivelyDragging) FontWeight.Bold else FontWeight.Normal,
+            color = when {
+                isActivelyDragging -> activeColor
+                gainDb >= 0.5f -> activeColor
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            },
             textAlign = TextAlign.Center,
             maxLines = 1
         )
@@ -1628,31 +1862,15 @@ private fun VerticalEqBandFader(
                 .fillMaxWidth()
                 .padding(vertical = 6.dp)
                 .onSizeChanged { trackHeightPx = it.height.toFloat().coerceAtLeast(1f) }
-                .pointerInput(Unit) {
-                    detectTapGestures { offset ->
-                        val ratio = 1f - (offset.y / trackHeightPx).coerceIn(0f, 1f)
-                        val db = ((ratio * 24f) - 12f).coerceIn(-12f, 12f)
-                        latestOnGainChange(db)
-                        latestOnFinished()
-                    }
-                }
-                .pointerInput(Unit) {
-                    detectVerticalDragGestures(
-                        onDragEnd = { latestOnFinished() },
-                        onDragCancel = { latestOnFinished() }
-                    ) { change, _ ->
-                        change.consume()
-                        val ratio = 1f - (change.position.y / trackHeightPx).coerceIn(0f, 1f)
-                        val db = ((ratio * 24f) - 12f).coerceIn(-12f, 12f)
-                        latestOnGainChange(db)
-                    }
-                },
+                .then(faderGestureModifier),
             contentAlignment = Alignment.Center
         ) {
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer {}
+                    .graphicsLayer {
+                        alpha = if (isLocked) 0.72f else 1f
+                    }
             ) {
                 val cx = size.width / 2f
                 val topPad = 8.dp.toPx()
@@ -1687,13 +1905,13 @@ private fun VerticalEqBandFader(
                 )
 
                 drawCircle(
-                    color = activeColor.copy(alpha = 0.28f),
-                    radius = 9.dp.toPx(),
+                    color = activeColor.copy(alpha = if (isActivelyDragging) 0.45f else 0.28f),
+                    radius = if (isActivelyDragging) 12.dp.toPx() else 9.dp.toPx(),
                     center = Offset(cx, knobY)
                 )
                 drawCircle(
                     color = activeColor,
-                    radius = 5.5.dp.toPx(),
+                    radius = if (isActivelyDragging) 6.5.dp.toPx() else 5.5.dp.toPx(),
                     center = Offset(cx, knobY)
                 )
             }

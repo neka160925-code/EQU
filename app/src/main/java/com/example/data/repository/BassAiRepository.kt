@@ -144,6 +144,10 @@ class BassAiRepository(private val database: AppDatabase) {
 
     suspend fun updateHardwareProfile(profile: HardwareProfileEntity) = withContext(Dispatchers.IO) { hardwareDao.upsert(profile) }
 
+    suspend fun updateHardwareProfileBalance(id: String, balanceDb: Float) = withContext(Dispatchers.IO) {
+        hardwareDao.updateBalanceDb(id, balanceDb.coerceIn(-3.0f, 3.0f))
+    }
+
     suspend fun deleteHardwareProfile(id: String) = withContext(Dispatchers.IO) { hardwareDao.deleteById(id) }
 
     suspend fun exportBackupJson(): String = withContext(Dispatchers.IO) {
@@ -219,6 +223,7 @@ class BassAiRepository(private val database: AppDatabase) {
                     put("mbcThresholdDb", hw.mbcThresholdDb.toDouble())
                     put("mbcRatio", hw.mbcRatio.toDouble())
                     put("highPassCut31Hz", hw.highPassCut31Hz)
+                    put("balanceDb", hw.balanceDb.toDouble())
                 }
             )
         }
@@ -328,7 +333,8 @@ class BassAiRepository(private val database: AppDatabase) {
                         mbcLowFreqActive = obj.optBoolean("mbcLowFreqActive", true),
                         mbcThresholdDb = obj.optDouble("mbcThresholdDb", -16.0).toFloat(),
                         mbcRatio = obj.optDouble("mbcRatio", 3.0).toFloat(),
-                        highPassCut31Hz = obj.optBoolean("highPassCut31Hz", false)
+                        highPassCut31Hz = obj.optBoolean("highPassCut31Hz", false),
+                        balanceDb = obj.optDouble("balanceDb", 0.0).toFloat().coerceIn(-3.0f, 3.0f)
                     )
                 )
             }

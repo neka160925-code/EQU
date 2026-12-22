@@ -53,5 +53,6 @@ data class HardwareProfileEntity(
     val mbcLowFreqActive: Boolean,
     val mbcThresholdDb: Float,
     val mbcRatio: Float,
-    val highPassCut31Hz: Boolean
+    val highPassCut31Hz: Boolean,
+    val balanceDb: Float = 0f
 )

@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -13,6 +14,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.HardwareProfileIds
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 
 private val Context.bassAiDataStore: DataStore<Preferences> by preferencesDataStore(name = "bassai_eq_prefs")
 
@@ -35,12 +37,19 @@ data class UserSettings(
     val youtubeGainOffsetDb: Float = 0.0f,
     val onboardingCompleted: Boolean = false,
     val tileActionMode: String = TILE_MODE_TOGGLE_DSP,
+    val bluetoothVolumeMemoryEnabled: Boolean = true,
+    val bluetoothMaxSafetyVolumePercent: Int = DEFAULT_BT_MAX_SAFETY_VOLUME_PERCENT,
+    val bluetoothDeviceVolumes: Map<String, Int> = emptyMap(),
+    val autoBatterySaverBelow20Enabled: Boolean = true,
     val monitoredPackages: Set<String> = DEFAULT_MONITORED_PACKAGES,
     val githubUpdateRepo: String = DEFAULT_GITHUB_REPO
 ) {
     companion object {
         const val TILE_MODE_TOGGLE_DSP = "TOGGLE_DSP"
         const val TILE_MODE_CYCLE_PRESET = "CYCLE_PRESET"
+        const val DEFAULT_BT_MAX_SAFETY_VOLUME_PERCENT = 80
+        const val MIN_BT_SAFETY_VOLUME_PERCENT = 40
+        const val MAX_BT_SAFETY_VOLUME_PERCENT = 100
         const val DEFAULT_GITHUB_REPO = "neka160925-code/EQU"
         val DEFAULT_MONITORED_PACKAGES = setOf(
             "com.spotify.music",
@@ -69,6 +78,10 @@ class UserPreferencesRepository(private val context: Context) {
         val YOUTUBE_GAIN_OFFSET_DB = floatPreferencesKey("youtube_gain_offset_db")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
         val TILE_ACTION_MODE = stringPreferencesKey("tile_action_mode")
+        val BT_VOLUME_MEMORY_ENABLED = booleanPreferencesKey("bt_volume_memory_enabled")
+        val BT_MAX_SAFETY_VOLUME_PERCENT = intPreferencesKey("bt_max_safety_volume_percent")
+        val BT_DEVICE_VOLUMES_JSON = stringPreferencesKey("bt_device_volumes_json")
+        val AUTO_BATTERY_SAVER_BELOW_20 = booleanPreferencesKey("auto_battery_saver_below_20")
         val MONITORED_PACKAGES = stringSetPreferencesKey("monitored_packages")
         val GITHUB_UPDATE_REPO = stringPreferencesKey("github_update_repo")
     }
@@ -94,6 +107,16 @@ class UserPreferencesRepository(private val context: Context) {
             youtubeGainOffsetDb = prefs[Keys.YOUTUBE_GAIN_OFFSET_DB] ?: 0.0f,
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
             tileActionMode = prefs[Keys.TILE_ACTION_MODE] ?: UserSettings.TILE_MODE_TOGGLE_DSP,
+            bluetoothVolumeMemoryEnabled = prefs[Keys.BT_VOLUME_MEMORY_ENABLED] ?: true,
+            bluetoothMaxSafetyVolumePercent = (
+                prefs[Keys.BT_MAX_SAFETY_VOLUME_PERCENT]
+                    ?: UserSettings.DEFAULT_BT_MAX_SAFETY_VOLUME_PERCENT
+                ).coerceIn(
+                UserSettings.MIN_BT_SAFETY_VOLUME_PERCENT,
+                UserSettings.MAX_BT_SAFETY_VOLUME_PERCENT
+            ),
+            bluetoothDeviceVolumes = decodeBluetoothVolumesMap(prefs[Keys.BT_DEVICE_VOLUMES_JSON]),
+            autoBatterySaverBelow20Enabled = prefs[Keys.AUTO_BATTERY_SAVER_BELOW_20] ?: true,
             monitoredPackages = prefs[Keys.MONITORED_PACKAGES] ?: UserSettings.DEFAULT_MONITORED_PACKAGES,
             githubUpdateRepo = prefs[Keys.GITHUB_UPDATE_REPO] ?: UserSettings.DEFAULT_GITHUB_REPO
         )
@@ -171,6 +194,48 @@ class UserPreferencesRepository(private val context: Context) {
         context.bassAiDataStore.edit { it[Keys.TILE_ACTION_MODE] = mode }
     }
 
+    suspend fun setBluetoothVolumeMemoryEnabled(enabled: Boolean) {
+        context.bassAiDataStore.edit { it[Keys.BT_VOLUME_MEMORY_ENABLED] = enabled }
+    }
+
+    suspend fun setBluetoothMaxSafetyVolumePercent(percent: Int) {
+        val clamped = percent.coerceIn(
+            UserSettings.MIN_BT_SAFETY_VOLUME_PERCENT,
+            UserSettings.MAX_BT_SAFETY_VOLUME_PERCENT
+        )
+        context.bassAiDataStore.edit { it[Keys.BT_MAX_SAFETY_VOLUME_PERCENT] = clamped }
+    }
+
+    suspend fun saveBluetoothDeviceVolume(deviceName: String, volumePercent: Int) {
+        val key = normalizeBluetoothDeviceKey(deviceName) ?: return
+        val clamped = volumePercent.coerceIn(0, 100)
+        context.bassAiDataStore.edit { prefs ->
+            val current = decodeBluetoothVolumesMap(prefs[Keys.BT_DEVICE_VOLUMES_JSON]).toMutableMap()
+            if (current[key] == clamped) return@edit
+            current[key] = clamped
+            prefs[Keys.BT_DEVICE_VOLUMES_JSON] = encodeBluetoothVolumesMap(current)
+        }
+    }
+
+    suspend fun removeBluetoothDeviceVolume(deviceKey: String) {
+        context.bassAiDataStore.edit { prefs ->
+            val current = decodeBluetoothVolumesMap(prefs[Keys.BT_DEVICE_VOLUMES_JSON]).toMutableMap()
+            if (current.remove(deviceKey) != null) {
+                prefs[Keys.BT_DEVICE_VOLUMES_JSON] = encodeBluetoothVolumesMap(current)
+            }
+        }
+    }
+
+    suspend fun clearBluetoothDeviceVolumes() {
+        context.bassAiDataStore.edit { prefs ->
+            prefs.remove(Keys.BT_DEVICE_VOLUMES_JSON)
+        }
+    }
+
+    suspend fun setAutoBatterySaverBelow20Enabled(enabled: Boolean) {
+        context.bassAiDataStore.edit { it[Keys.AUTO_BATTERY_SAVER_BELOW_20] = enabled }
+    }
+
     suspend fun addMonitoredPackage(packageName: String) {
         val clean = packageName.trim()
         if (clean.isEmpty()) return
@@ -191,5 +256,49 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setGithubUpdateRepo(repo: String) {
         val clean = repo.trim().ifBlank { UserSettings.DEFAULT_GITHUB_REPO }
         context.bassAiDataStore.edit { it[Keys.GITHUB_UPDATE_REPO] = clean }
+    }
+
+    companion object {
+        fun normalizeBluetoothDeviceKey(rawName: String?): String? {
+            val clean = rawName?.trim().orEmpty()
+            if (clean.isEmpty()) return null
+            val lower = clean.lowercase()
+            if (lower.contains("concede permiso") ||
+                lower == "altavoz interno" ||
+                lower == "altavoz del teléfono"
+            ) {
+                return null
+            }
+            return clean
+        }
+
+        private fun decodeBluetoothVolumesMap(rawJson: String?): Map<String, Int> {
+            if (rawJson.isNullOrBlank()) return emptyMap()
+            return try {
+                val obj = JSONObject(rawJson)
+                val result = LinkedHashMap<String, Int>()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val vol = obj.optInt(key, -1)
+                    if (key.isNotBlank() && vol in 0..100) {
+                        result[key] = vol
+                    }
+                }
+                result
+            } catch (_: Exception) {
+                emptyMap()
+            }
+        }
+
+        private fun encodeBluetoothVolumesMap(map: Map<String, Int>): String {
+            val obj = JSONObject()
+            map.forEach { (k, v) ->
+                if (k.isNotBlank()) {
+                    obj.put(k, v.coerceIn(0, 100))
+                }
+            }
+            return obj.toString()
+        }
     }
 }

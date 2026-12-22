@@ -17,12 +17,14 @@ import com.example.data.local.SongClassificationEntity
 import com.example.data.local.UserSettings
 import com.example.data.model.HardwareProfileIds
 import com.example.data.model.toBandsCsv
+import com.example.dsp.AudioDspManager
 import com.example.dsp.AutoEqParser
 import com.example.dsp.DspTelemetry
 import com.example.dsp.PresetShareCodec
 import com.example.dsp.SpectrumMeterState
 import com.example.dsp.ToneCalibrationState
 import com.example.service.BassAiEngineHub
+import com.example.service.BassAiQuickTileService
 import com.example.service.LiveEngineState
 import com.example.updater.AppUpdateState
 import com.example.updater.AppUpdater
@@ -69,6 +71,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var extraBassPersistJob: Job? = null
     private var stereoWidthPersistJob: Job? = null
+    private var balancePersistJob: Job? = null
     private var spotifyGainPersistJob: Job? = null
     private var youtubeGainPersistJob: Job? = null
 
@@ -206,6 +209,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun resolveActiveHardwareProfileIdForBalance(): String {
+        val state = uiState.value
+        return state.liveState.activeHardwareProfile?.id
+            ?: if (state.settings.selectedHardwareProfileId != HardwareProfileIds.AUTO) {
+                state.settings.selectedHardwareProfileId
+            } else {
+                state.liveState.connectedDevice.matchedHardwareProfileId
+            }
+    }
+
+    fun setStereoBalanceDb(db: Float) {
+        val snapped = AudioDspManager.snapBalanceDb(db)
+        BassAiEngineHub.updateBalanceLive(snapped)
+        val profileId = resolveActiveHardwareProfileIdForBalance()
+        balancePersistJob?.cancel()
+        balancePersistJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(SLIDER_PERSIST_DEBOUNCE_MS)
+            repository.updateHardwareProfileBalance(profileId, snapped)
+        }
+    }
+
+    fun commitStereoBalanceDb(db: Float) {
+        val snapped = AudioDspManager.snapBalanceDb(db)
+        BassAiEngineHub.updateBalanceLive(snapped)
+        val profileId = resolveActiveHardwareProfileIdForBalance()
+        balancePersistJob?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.updateHardwareProfileBalance(profileId, snapped)
+        }
+    }
+
+    fun resetStereoBalance() {
+        BassAiEngineHub.updateBalanceLive(0f)
+        val profileId = resolveActiveHardwareProfileIdForBalance()
+        val profileName = uiState.value.liveState.activeHardwareProfile?.name ?: "perfil activo"
+        balancePersistJob?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.updateHardwareProfileBalance(profileId, 0f)
+            _snackbarMessage.value = "Balance L/R centrado en 0.0 dB ($profileName)"
+        }
+    }
+
     fun toggleAutoVoiceClearMode(enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
             preferences.setAutoVoiceClearModeEnabled(enabled)
@@ -292,9 +337,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             preferences.setTileActionMode(mode)
             _snackbarMessage.value = if (mode == UserSettings.TILE_MODE_CYCLE_PRESET) {
-                "Mosaico rápido configurado para cambiar de perfil con un toque"
+                "Mosaico rápido configurado para ciclar perfiles guardados con un toque"
             } else {
-                "Mosaico rápido configurado para activar/desactivar el DSP"
+                "Mosaico rápido configurado para alternar Activo / Bypass"
+            }
+        }
+    }
+
+    fun requestPinQuickSettingsTile(context: Context) {
+        BassAiQuickTileService.requestPinTile(context) { message ->
+            _snackbarMessage.value = message
+        }
+    }
+
+    fun toggleBluetoothVolumeMemory(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            preferences.setBluetoothVolumeMemoryEnabled(enabled)
+            _snackbarMessage.value = if (enabled) {
+                "Memoria automática de volumen Bluetooth activada (límite ${uiState.value.settings.bluetoothMaxSafetyVolumePercent}%)"
+            } else {
+                "Memoria automática de volumen Bluetooth desactivada"
+            }
+        }
+    }
+
+    fun setBluetoothMaxSafetyVolumePercent(percent: Int) {
+        val clamped = percent.coerceIn(
+            UserSettings.MIN_BT_SAFETY_VOLUME_PERCENT,
+            UserSettings.MAX_BT_SAFETY_VOLUME_PERCENT
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            preferences.setBluetoothMaxSafetyVolumePercent(clamped)
+            BassAiEngineHub.enforceBluetoothSafetyCapNow(clamped)
+        }
+    }
+
+    fun removeBluetoothDeviceVolume(deviceKey: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            preferences.removeBluetoothDeviceVolume(deviceKey)
+            _snackbarMessage.value = "Volumen guardado de '$deviceKey' eliminado"
+        }
+    }
+
+    fun clearBluetoothDeviceVolumes() {
+        viewModelScope.launch(Dispatchers.IO) {
+            preferences.clearBluetoothDeviceVolumes()
+            _snackbarMessage.value = "Memoria de volumen Bluetooth restablecida"
+        }
+    }
+
+    fun toggleAutoBatterySaverBelow20(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            preferences.setAutoBatterySaverBelow20Enabled(enabled)
+            _snackbarMessage.value = if (enabled) {
+                "🌿 Ahorro de Batería Automático (< 20%) activado · Pausa RTA y análisis bajo 20%"
+            } else {
+                "Ahorro de Batería Automático (< 20%) desactivado"
             }
         }
     }

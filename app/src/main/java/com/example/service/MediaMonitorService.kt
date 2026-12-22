@@ -37,6 +37,8 @@ import com.example.dsp.AudioSessionReceiver
 import com.example.dsp.AudioTransportType
 import com.example.dsp.AudioVisualizerEngine
 import com.example.dsp.BassToneCalibrator
+import com.example.dsp.BatteryPowerState
+import com.example.dsp.BatterySaverMonitor
 import com.example.dsp.BluetoothAudioDetector
 import com.example.dsp.CallAudioModeState
 import com.example.dsp.CallVoiceModeMonitor
@@ -45,6 +47,7 @@ import com.example.dsp.DspTargetProfile
 import com.example.dsp.DspTelemetry
 import com.example.dsp.LoudnessState
 import com.example.dsp.SpectrumMeterState
+import com.example.dsp.SystemAudioEffectDetector
 import com.example.dsp.ToneCalibrationState
 import com.example.dsp.VolumeLoudnessMonitor
 import com.example.widget.BassAiAppWidgetProvider
@@ -58,6 +61,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 private const val TAG = "MediaMonitorService"
 
@@ -85,7 +89,12 @@ data class LiveEngineState(
     val aiErrorMessage: String? = null,
     val isOnline: Boolean = false,
     val isNotificationAccessGranted: Boolean = false,
-    val isServiceRunning: Boolean = false
+    val isServiceRunning: Boolean = false,
+    val detectedSystemAudioEffects: List<String> = emptyList(),
+    val batteryPercent: Int = 100,
+    val isBatteryCharging: Boolean = false,
+    val isSmartBatteryEcoActive: Boolean = false,
+    val lastRestoredBtVolumeNote: String? = null
 )
 
 private data class MusicProfileSnapshot(
@@ -132,6 +141,8 @@ object BassAiEngineHub {
         private set
     lateinit var callModeMonitor: CallVoiceModeMonitor
         private set
+    lateinit var batterySaverMonitor: BatterySaverMonitor
+        private set
     lateinit var decisionEngine: HybridDecisionEngine
         private set
 
@@ -160,9 +171,20 @@ object BassAiEngineHub {
     private var latestCallState: CallAudioModeState = CallAudioModeState()
 
     @Volatile
+    private var latestBatteryState: BatteryPowerState = BatteryPowerState()
+
+    @Volatile
+    private var suppressBtVolumeSaveUntilMs: Long = 0L
+
+    private var btVolumeSaveJob: Job? = null
+    private var btVolumeRestoreJob: Job? = null
+
+    @Volatile
     private var liveExtraBassOverrideDb: Float? = null
     @Volatile
     private var liveStereoWidthOverridePercent: Float? = null
+    @Volatile
+    private var liveBalanceOverrideDb: Float? = null
     @Volatile
     private var liveSpotifyGainOverrideDb: Float? = null
     @Volatile
@@ -229,6 +251,7 @@ object BassAiEngineHub {
             bluetoothDetector = BluetoothAudioDetector(appContext)
             loudnessMonitor = VolumeLoudnessMonitor(appContext)
             callModeMonitor = CallVoiceModeMonitor(appContext)
+            batterySaverMonitor = BatterySaverMonitor(appContext)
             decisionEngine = HybridDecisionEngine(
                 context = appContext,
                 repository = repository,
@@ -281,15 +304,18 @@ object BassAiEngineHub {
             bluetoothDetector.start()
             loudnessMonitor.start()
             callModeMonitor.start()
+            batterySaverMonitor.start()
 
             val favorite = repository.getFavoriteDefaultPreset()
             val hasNotifAccess = MediaMonitorService.isNotificationListenerEnabled(appContext)
+            val duplicateEffects = SystemAudioEffectDetector.detectPotentialDuplicateEffects()
             _liveState.value = _liveState.value.copy(
                 activeProfileLabel = favorite?.name ?: _liveState.value.activeProfileLabel,
                 currentUserBandsDb = favorite?.bandsCsv?.parseBandsCsv() ?: _liveState.value.currentUserBandsDb,
                 currentPreAmpOffsetDb = favorite?.preAmpOffsetDb ?: 0f,
                 isOnline = decisionEngine.isInternetAvailable(),
                 isNotificationAccessGranted = hasNotifAccess,
+                detectedSystemAudioEffects = duplicateEffects,
                 decisionReason = if (hasNotifAccess) {
                     "Escuchando sesiones de Spotify y YouTube en tiempo real."
                 } else {
@@ -305,6 +331,9 @@ object BassAiEngineHub {
                 latestSettings = settings
                 liveExtraBassOverrideDb = null
                 liveStereoWidthOverridePercent = null
+                if (prev.selectedHardwareProfileId != settings.selectedHardwareProfileId) {
+                    liveBalanceOverrideDb = null
+                }
                 liveSpotifyGainOverrideDb = null
                 liveYoutubeGainOverrideDb = null
                 dspManager.setEnabled(settings.dspEnabled)
@@ -354,13 +383,23 @@ object BassAiEngineHub {
                     }
                 }
 
+                // Update Smart Battery Saver (<20%) state whenever toggle changes
+                if (prev.autoBatterySaverBelow20Enabled != settings.autoBatterySaverBelow20Enabled) {
+                    applyBatteryEcoModeState()
+                }
+
+                // Refresh Quick Settings tile whenever tile action mode changes
+                if (prev.tileActionMode != settings.tileActionMode) {
+                    BassAiQuickTileService.requestTileUpdate(appContext)
+                }
+
                 // Fast zero-glitch update when toggling <25 Hz subsonic filter
                 if (prev.subsonicFilter25HzEnabled != settings.subsonicFilter25HzEnabled) {
                     dspManager.updateSubsonicFilter25HzFast(settings.subsonicFilter25HzEnabled)
                 }
 
-                // Avoid redundant 1-second smooth ramp when only slider-persisted gains just landed in DataStore
-                val onlyGainSliderChanged = prev.dspEnabled == settings.dspEnabled &&
+                // Avoid redundant 1-second smooth ramp when only slider-persisted gains or non-DSP prefs just landed in DataStore
+                val onlyNonDspOrGainChanged = prev.dspEnabled == settings.dspEnabled &&
                     prev.selectedHardwareProfileId == settings.selectedHardwareProfileId &&
                     prev.mbcEnabled == settings.mbcEnabled &&
                     prev.limiterEnabled == settings.limiterEnabled &&
@@ -370,7 +409,21 @@ object BassAiEngineHub {
                     prev.manualPresetId == settings.manualPresetId &&
                     prev.autoVoiceClearModeEnabled == settings.autoVoiceClearModeEnabled &&
                     prev.callVoiceClarityEnabled == settings.callVoiceClarityEnabled
-                recomputeHardwareAndDsp(smooth = !onlyGainSliderChanged)
+                val onlyMetadataPrefsChanged = onlyNonDspOrGainChanged &&
+                    prev.extraBassDb == settings.extraBassDb &&
+                    prev.stereoWidthPercent == settings.stereoWidthPercent &&
+                    prev.spotifyGainOffsetDb == settings.spotifyGainOffsetDb &&
+                    prev.youtubeGainOffsetDb == settings.youtubeGainOffsetDb
+                if (!onlyMetadataPrefsChanged) {
+                    recomputeHardwareAndDsp(smooth = !onlyNonDspOrGainChanged)
+                }
+            }
+        }
+
+        scope.launch {
+            batterySaverMonitor.state.collect { batteryState ->
+                latestBatteryState = batteryState
+                applyBatteryEcoModeState()
             }
         }
 
@@ -406,14 +459,41 @@ object BassAiEngineHub {
                 latestLoudness = loudness
                 // Zero-glitch real-time Fletcher-Munson update on 31 Hz & 62 Hz when physical volume changes
                 applyLiveBandsFastPath(intArrayOf(0, 1))
+
+                // Persist per-device Bluetooth STREAM_MUSIC volume in DataStore (debounced, outside restore grace window)
+                val device = _liveState.value.connectedDevice
+                if (device.isBluetooth &&
+                    latestSettings.bluetoothVolumeMemoryEnabled &&
+                    System.currentTimeMillis() >= suppressBtVolumeSaveUntilMs
+                ) {
+                    scheduleSaveBluetoothDeviceVolume(device.deviceName, loudness.volumePercent)
+                }
             }
         }
 
         scope.launch {
             repository.hardwareProfilesFlow.collect { profiles ->
+                val prevActive = _liveState.value.activeHardwareProfile
                 hardwareProfilesCache = profiles
                 bluetoothDetector.updateHardwareProfiles(profiles)
-                recomputeHardwareAndDsp(smooth = false)
+                val nextActive = resolveActiveHardwareProfile(_liveState.value)
+                val onlyBalanceUpdated = prevActive != null &&
+                    nextActive != null &&
+                    prevActive.id == nextActive.id &&
+                    prevActive.baseBandsCsv == nextActive.baseBandsCsv &&
+                    prevActive.basePreAmpDb == nextActive.basePreAmpDb &&
+                    prevActive.mbcLowFreqActive == nextActive.mbcLowFreqActive &&
+                    prevActive.mbcThresholdDb == nextActive.mbcThresholdDb &&
+                    prevActive.mbcRatio == nextActive.mbcRatio &&
+                    prevActive.highPassCut31Hz == nextActive.highPassCut31Hz
+                if (onlyBalanceUpdated) {
+                    liveBalanceOverrideDb = null
+                    _liveState.value = _liveState.value.copy(activeHardwareProfile = nextActive)
+                    dspManager.updateBalanceFast(nextActive.balanceDb)
+                } else {
+                    liveBalanceOverrideDb = null
+                    recomputeHardwareAndDsp(smooth = false)
+                }
             }
         }
 
@@ -427,23 +507,163 @@ object BassAiEngineHub {
                         !prevDevice.isBluetooth ||
                         !prevDevice.deviceName.equals(device.deviceName, ignoreCase = true)
                     )
+                val deviceChanged = prevDevice == null ||
+                    prevDevice.isBluetooth != device.isBluetooth ||
+                    !prevDevice.deviceName.equals(device.deviceName, ignoreCase = true) ||
+                    prevDevice.matchedHardwareProfileId != device.matchedHardwareProfileId
 
+                if (deviceChanged) {
+                    liveBalanceOverrideDb = null
+                }
+
+                val duplicateEffects = if (_liveState.value.isSmartBatteryEcoActive) {
+                    _liveState.value.detectedSystemAudioEffects
+                } else {
+                    SystemAudioEffectDetector.detectPotentialDuplicateEffects()
+                }
                 _liveState.value = _liveState.value.copy(
                     connectedDevice = device,
-                    isOnline = decisionEngine.isInternetAvailable()
+                    isOnline = decisionEngine.isInternetAvailable(),
+                    detectedSystemAudioEffects = duplicateEffects,
+                    lastRestoredBtVolumeNote = if (!device.isBluetooth) null else _liveState.value.lastRestoredBtVolumeNote
                 )
 
                 if (isFreshBluetoothConnect) {
-                    Log.d(TAG, "Bluetooth headphones connected (${device.deviceName}) -> 300ms anti-clipping fade-in ramp")
+                    Log.d(TAG, "Bluetooth headphones connected (${device.deviceName}) -> 300ms anti-clipping fade-in ramp + volume restore")
+                    if (latestSettings.bluetoothVolumeMemoryEnabled) {
+                        scheduleRestoreBluetoothDeviceVolume(device.deviceName)
+                    }
                     recomputeHardwareAndDsp(
                         smooth = true,
                         transitionDurationMs = AudioDspManager.BLUETOOTH_FADE_IN_MS,
                         fadeInFromMuted = true
                     )
-                } else {
+                } else if (deviceChanged) {
                     recomputeHardwareAndDsp(smooth = true)
                 }
             }
+        }
+    }
+
+    private fun applyBatteryEcoModeState() {
+        val ecoActive = latestSettings.autoBatterySaverBelow20Enabled && latestBatteryState.isBelowThreshold
+        val current = _liveState.value
+        if (current.batteryPercent != latestBatteryState.batteryPercent ||
+            current.isBatteryCharging != latestBatteryState.isCharging ||
+            current.isSmartBatteryEcoActive != ecoActive
+        ) {
+            _liveState.value = current.copy(
+                batteryPercent = latestBatteryState.batteryPercent,
+                isBatteryCharging = latestBatteryState.isCharging,
+                isSmartBatteryEcoActive = ecoActive
+            )
+        }
+        if (initialized) {
+            visualizerEngine.setBatteryEcoSuspended(ecoActive, _liveState.value.activeAudioSessionId)
+        }
+    }
+
+    private fun scheduleSaveBluetoothDeviceVolume(deviceName: String, volumePercent: Int) {
+        val key = UserPreferencesRepository.normalizeBluetoothDeviceKey(deviceName) ?: return
+        btVolumeSaveJob?.cancel()
+        btVolumeSaveJob = scope.launch {
+            delay(450L)
+            val currentDevice = _liveState.value.connectedDevice
+            if (!currentDevice.isBluetooth) return@launch
+            if (!currentDevice.deviceName.equals(deviceName, ignoreCase = true)) return@launch
+            if (System.currentTimeMillis() < suppressBtVolumeSaveUntilMs) return@launch
+            preferencesRepository.saveBluetoothDeviceVolume(key, volumePercent)
+        }
+    }
+
+    private fun scheduleRestoreBluetoothDeviceVolume(deviceName: String) {
+        val key = UserPreferencesRepository.normalizeBluetoothDeviceKey(deviceName) ?: return
+        // Suppress saving during Bluetooth A2DP/BLE audio sink handoff so system default volume doesn't overwrite memory
+        suppressBtVolumeSaveUntilMs = System.currentTimeMillis() + 2_200L
+        btVolumeRestoreJob?.cancel()
+        btVolumeRestoreJob = scope.launch {
+            // Wait briefly for Android to finish routing STREAM_MUSIC to the Bluetooth output sink
+            delay(450L)
+            val currentDevice = _liveState.value.connectedDevice
+            if (!currentDevice.isBluetooth || !currentDevice.deviceName.equals(deviceName, ignoreCase = true)) {
+                return@launch
+            }
+            val settings = preferencesRepository.settingsFlow.first()
+            if (!settings.bluetoothVolumeMemoryEnabled) return@launch
+
+            val am = appContext.getSystemService(AudioManager::class.java) ?: return@launch
+            val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val currentVolIndex = am.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, maxVol)
+            val currentPercent = ((currentVolIndex.toFloat() / maxVol.toFloat()) * 100f).roundToInt().coerceIn(0, 100)
+            val maxSafetyPercent = settings.bluetoothMaxSafetyVolumePercent.coerceIn(
+                UserSettings.MIN_BT_SAFETY_VOLUME_PERCENT,
+                UserSettings.MAX_BT_SAFETY_VOLUME_PERCENT
+            )
+
+            val savedPercent = settings.bluetoothDeviceVolumes[key]
+            if (savedPercent != null) {
+                val safeTargetPercent = savedPercent.coerceAtMost(maxSafetyPercent)
+                val targetIndex = ((safeTargetPercent / 100f) * maxVol).roundToInt().coerceIn(0, maxVol)
+                try {
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, targetIndex, 0)
+                    loudnessMonitor.refreshVolume()
+                    val cappedNote = if (savedPercent > maxSafetyPercent) {
+                        "Volumen BT restaurado y limitado a $safeTargetPercent% (seguridad auditiva)"
+                    } else {
+                        "Volumen de $key restaurado al $safeTargetPercent%"
+                    }
+                    _liveState.value = _liveState.value.copy(lastRestoredBtVolumeNote = cappedNote)
+                    Log.d(TAG, "Restored BT volume for $key: saved=$savedPercent%, applied=$safeTargetPercent% (idx=$targetIndex/$maxVol)")
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed restoring Bluetooth volume for $key", e)
+                }
+            } else {
+                // First time seeing this Bluetooth device: enforce ear safety cap if current volume is louder
+                val safeInitialPercent = currentPercent.coerceAtMost(maxSafetyPercent)
+                if (currentPercent > maxSafetyPercent) {
+                    val targetIndex = ((safeInitialPercent / 100f) * maxVol).roundToInt().coerceIn(0, maxVol)
+                    try {
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, targetIndex, 0)
+                        loudnessMonitor.refreshVolume()
+                        _liveState.value = _liveState.value.copy(
+                            lastRestoredBtVolumeNote = "Límite auditivo aplicado en $key: $safeInitialPercent%"
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed applying ear safety cap for $key", e)
+                    }
+                }
+                preferencesRepository.saveBluetoothDeviceVolume(key, safeInitialPercent)
+            }
+        }
+    }
+
+    /**
+     * Immediately enforces a newly lowered safety cap if a Bluetooth device is currently connected above it.
+     */
+    fun enforceBluetoothSafetyCapNow(maxSafetyPercent: Int) {
+        if (!initialized) return
+        val device = _liveState.value.connectedDevice
+        if (!device.isBluetooth || !latestSettings.bluetoothVolumeMemoryEnabled) return
+        val clampedCap = maxSafetyPercent.coerceIn(
+            UserSettings.MIN_BT_SAFETY_VOLUME_PERCENT,
+            UserSettings.MAX_BT_SAFETY_VOLUME_PERCENT
+        )
+        try {
+            val am = appContext.getSystemService(AudioManager::class.java) ?: return
+            val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val currentIdx = am.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, maxVol)
+            val currentPercent = ((currentIdx.toFloat() / maxVol.toFloat()) * 100f).roundToInt()
+            if (currentPercent > clampedCap) {
+                suppressBtVolumeSaveUntilMs = System.currentTimeMillis() + 1_200L
+                val targetIndex = ((clampedCap / 100f) * maxVol).roundToInt().coerceIn(0, maxVol)
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, targetIndex, 0)
+                loudnessMonitor.refreshVolume()
+                scope.launch {
+                    preferencesRepository.saveBluetoothDeviceVolume(device.deviceName, clampedCap)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed enforcing Bluetooth safety volume cap", e)
         }
     }
 
@@ -654,10 +874,16 @@ object BassAiEngineHub {
                 )
             }
 
+            // In Smart Battery Saver (<20%), pause secondary cloud AI classification and use instant local cache/keywords only
+            val effectiveSettingsForAnalysis = if (_liveState.value.isSmartBatteryEcoActive) {
+                settings.copy(strictOfflineMode = true)
+            } else {
+                settings
+            }
             val decision = decisionEngine.resolveTrackProfile(
                 title = cleanTitle,
                 artist = cleanArtist,
-                settings = settings
+                settings = effectiveSettingsForAnalysis
             )
 
             // If AI/Room classified as VOCAL_CLEAR while autoVoiceClearModeEnabled is ON, also mark voice clear active
@@ -1013,6 +1239,15 @@ object BassAiEngineHub {
     }
 
     /**
+     * Zero-glitch fast-path live drag for fine Left/Right Stereo Balance (-3.0 dB .. +3.0 dB in 0.2 dB steps).
+     */
+    fun updateBalanceLive(balanceDb: Float) {
+        val snapped = AudioDspManager.snapBalanceDb(balanceDb)
+        liveBalanceOverrideDb = snapped
+        dspManager.updateBalanceFast(snapped)
+    }
+
+    /**
      * Fast-path in-memory Spotify/YouTube per-app gain offset drag update (updates master inputGain directly).
      */
     fun updatePerAppGainLive(isSpotify: Boolean, db: Float) {
@@ -1033,23 +1268,27 @@ object BassAiEngineHub {
         debouncedSyncJob?.cancel()
         scope.launch {
             if (!initialized) return@launch
-            BassAiTileService.requestTileUpdate(appContext)
+            BassAiQuickTileService.requestTileUpdate(appContext)
             BassAiAppWidgetProvider.requestWidgetUpdate(appContext)
         }
     }
 
     private fun scheduleDebouncedDspSync() {
+        if (_liveState.value.isSmartBatteryEcoActive) return
         debouncedSyncJob?.cancel()
         debouncedSyncJob = scope.launch {
             delay(350L)
             if (!initialized) return@launch
-            BassAiTileService.requestTileUpdate(appContext)
+            BassAiQuickTileService.requestTileUpdate(appContext)
             BassAiAppWidgetProvider.requestWidgetUpdate(appContext)
         }
     }
 
     fun setMomentaryBypass(bypassed: Boolean) {
         dspManager.setMomentaryBypass(bypassed)
+        if (initialized) {
+            BassAiQuickTileService.requestTileUpdate(appContext)
+        }
     }
 
     fun setSubsonicFilter25HzLive(enabled: Boolean) {
@@ -1089,9 +1328,15 @@ object BassAiEngineHub {
 
     fun refreshBluetoothDevices() {
         bluetoothDetector.refreshDevices()
+        val duplicateEffects = if (_liveState.value.isSmartBatteryEcoActive) {
+            _liveState.value.detectedSystemAudioEffects
+        } else {
+            SystemAudioEffectDetector.detectPotentialDuplicateEffects()
+        }
         _liveState.value = _liveState.value.copy(
             isOnline = decisionEngine.isInternetAvailable(),
-            isNotificationAccessGranted = MediaMonitorService.isNotificationListenerEnabled(appContext)
+            isNotificationAccessGranted = MediaMonitorService.isNotificationListenerEnabled(appContext),
+            detectedSystemAudioEffects = duplicateEffects
         )
     }
 
@@ -1133,19 +1378,21 @@ object BassAiEngineHub {
         visualizerEngine.attachToSession(activeSessionId)
     }
 
-    suspend fun cycleNextPresetFromTile() {
+    suspend fun cycleNextPresetFromTile(): String {
         val presets = repository.getAllPresetsSnapshot()
-        if (presets.isEmpty()) return
+        if (presets.isEmpty()) return _liveState.value.activeProfileLabel
         val currentId = latestSettings.manualPresetId
-        val nextId: Long? = if (currentId == null) {
-            presets.first().id
+        val nextPreset = if (currentId == null) {
+            presets.first()
         } else {
             val idx = presets.indexOfFirst { it.id == currentId }
-            if (idx < 0 || idx >= presets.lastIndex) null else presets[idx + 1].id
+            if (idx < 0 || idx >= presets.lastIndex) null else presets[idx + 1]
         }
-        applyManualPreset(nextId)
-        BassAiTileService.requestTileUpdate(appContext)
+        applyManualPreset(nextPreset?.id)
+        val appliedLabel = nextPreset?.name ?: "Auto Híbrido"
+        BassAiQuickTileService.requestTileUpdate(appContext)
         BassAiAppWidgetProvider.requestWidgetUpdate(appContext)
+        return appliedLabel
     }
 
     suspend fun toggleBassBoostFromWidget() {
@@ -1242,6 +1489,10 @@ object BassAiEngineHub {
             ((liveStereoWidthOverridePercent ?: latestSettings.stereoWidthPercent) / 100f).coerceIn(0f, 1f)
         }
 
+        val activeBalanceDb = AudioDspManager.snapBalanceDb(
+            liveBalanceOverrideDb ?: hwProfile?.balanceDb ?: 0f
+        )
+
         return DspTargetProfile(
             userBandsDb = state.currentUserBandsDb,
             hardwareProfile = effectiveHwProfile,
@@ -1258,7 +1509,8 @@ object BassAiEngineHub {
             appGainOffsetDb = appGainOffset,
             loudnessBoost31HzDb = loudness31,
             loudnessBoost62HzDb = loudness62,
-            volumePercent = latestLoudness.volumePercent
+            volumePercent = latestLoudness.volumePercent,
+            balanceDb = activeBalanceDb
         )
     }
 
@@ -1289,7 +1541,7 @@ object BassAiEngineHub {
             transitionDurationMs = transitionDurationMs,
             fadeInFromMuted = fadeInFromMuted
         )
-        BassAiTileService.requestTileUpdate(appContext)
+        BassAiQuickTileService.requestTileUpdate(appContext)
         BassAiAppWidgetProvider.requestWidgetUpdate(appContext)
     }
 
@@ -1330,9 +1582,10 @@ class MediaMonitorService : NotificationListenerService() {
     override fun onCreate() {
         super.onCreate()
         BassAiEngineHub.ensureInitialized(applicationContext)
-        // Ensure physical VOLUME_CHANGED_ACTION BroadcastReceiver and AudioManager call-mode listener are active
+        // Ensure physical VOLUME_CHANGED_ACTION, AudioManager call-mode listener, and battery saver monitor are active
         BassAiEngineHub.loudnessMonitor.start()
         BassAiEngineHub.callModeMonitor.start()
+        BassAiEngineHub.batterySaverMonitor.start()
         mediaSessionManager = getSystemService(MediaSessionManager::class.java)
 
         // Re-sync controllers whenever monitored package list changes in DataStore

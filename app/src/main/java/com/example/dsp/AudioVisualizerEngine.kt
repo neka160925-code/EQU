@@ -38,6 +38,7 @@ data class SpectrumMeterState(
     val peakHoldGrDb: Float = 0f,
     val limiterZone: LimiterLedZone = LimiterLedZone.IDLE,
     val isVisualizerActive: Boolean = false,
+    val isBatteryEcoPaused: Boolean = false,
     val hasAudioPermission: Boolean = false,
     val attachedSessionId: Int = -1,
     val frameId: Long = 0L
@@ -47,6 +48,7 @@ data class SpectrumMeterState(
         if (other !is SpectrumMeterState) return false
         return frameId == other.frameId &&
             isVisualizerActive == other.isVisualizerActive &&
+            isBatteryEcoPaused == other.isBatteryEcoPaused &&
             hasAudioPermission == other.hasAudioPermission &&
             attachedSessionId == other.attachedSessionId &&
             limiterZone == other.limiterZone
@@ -55,6 +57,7 @@ data class SpectrumMeterState(
     override fun hashCode(): Int {
         var result = frameId.hashCode()
         result = 31 * result + isVisualizerActive.hashCode()
+        result = 31 * result + isBatteryEcoPaused.hashCode()
         result = 31 * result + hasAudioPermission.hashCode()
         result = 31 * result + attachedSessionId
         result = 31 * result + limiterZone.hashCode()
@@ -76,6 +79,7 @@ class AudioVisualizerEngine(private val context: Context) {
     private var visualizer: Visualizer? = null
     private var attachedSessionId: Int = -1
     private var uiActive: Boolean = false
+    private var batteryEcoSuspended: Boolean = false
 
     @Volatile
     private var currentMaxBoostDb: Float = 0f
@@ -135,9 +139,9 @@ class AudioVisualizerEngine(private val context: Context) {
 
     fun setUiActive(active: Boolean, currentSessionId: Int) {
         synchronized(lock) {
-            if (uiActive == active && (active && visualizer?.enabled == true)) return
+            if (uiActive == active && (active && !batteryEcoSuspended && visualizer?.enabled == true)) return
             uiActive = active
-            if (active) {
+            if (active && !batteryEcoSuspended) {
                 attachInternal(currentSessionId, forceReconnect = false)
             } else {
                 pauseVisualizerForBattery()
@@ -146,14 +150,36 @@ class AudioVisualizerEngine(private val context: Context) {
     }
 
     /**
+     * Suspends native FFT Visualizer capture when Smart Battery Saver (< 20%) is active,
+     * keeping CPU & GPU draw overhead at zero while DynamicsProcessing DSP stays active.
+     */
+    fun setBatteryEcoSuspended(suspended: Boolean, currentSessionId: Int) {
+        synchronized(lock) {
+            if (batteryEcoSuspended == suspended) return
+            batteryEcoSuspended = suspended
+            if (suspended) {
+                pauseVisualizerForBattery()
+            } else if (uiActive) {
+                attachInternal(currentSessionId, forceReconnect = false)
+            } else {
+                frameCounter++
+                _state.value = _state.value.copy(
+                    isBatteryEcoPaused = false,
+                    frameId = frameCounter
+                )
+            }
+        }
+    }
+
+    /**
      * Pauses Visualizer capture (`enabled = false`) immediately on Lifecycle.Event.ON_STOP
-     * to save CPU and battery while keeping safe anti-crash error handling.
+     * or Smart Battery Saver (<20%) to save CPU and battery while keeping safe anti-crash error handling.
      */
     private fun pauseVisualizerForBattery() {
         try {
             visualizer?.enabled = false
         } catch (t: Throwable) {
-            Log.w(TAG, "Visualizer session died before ON_STOP; releasing stale handle", t)
+            Log.w(TAG, "Visualizer session died before pause; releasing stale handle", t)
             releaseVisualizerOnly()
         }
         smoothedBars.fill(0f)
@@ -170,6 +196,7 @@ class AudioVisualizerEngine(private val context: Context) {
             peakHoldGrDb = 0f,
             limiterZone = LimiterLedZone.IDLE,
             isVisualizerActive = false,
+            isBatteryEcoPaused = batteryEcoSuspended,
             frameId = frameCounter
         )
     }
@@ -177,14 +204,19 @@ class AudioVisualizerEngine(private val context: Context) {
     fun attachToSession(sessionId: Int, forceReconnect: Boolean = false) {
         synchronized(lock) {
             attachedSessionId = sessionId
-            if (!uiActive) {
-                frameCounter++
-                _state.value = _state.value.copy(
-                    hasAudioPermission = hasRecordAudioPermission(),
-                    attachedSessionId = sessionId,
-                    isVisualizerActive = false,
-                    frameId = frameCounter
-                )
+            if (!uiActive || batteryEcoSuspended) {
+                if (batteryEcoSuspended) {
+                    pauseVisualizerForBattery()
+                } else {
+                    frameCounter++
+                    _state.value = _state.value.copy(
+                        hasAudioPermission = hasRecordAudioPermission(),
+                        attachedSessionId = sessionId,
+                        isVisualizerActive = false,
+                        isBatteryEcoPaused = false,
+                        frameId = frameCounter
+                    )
+                }
                 return
             }
             attachInternal(sessionId, forceReconnect)
@@ -195,8 +227,12 @@ class AudioVisualizerEngine(private val context: Context) {
         synchronized(lock) {
             val granted = hasRecordAudioPermission()
             frameCounter++
-            _state.value = _state.value.copy(hasAudioPermission = granted, frameId = frameCounter)
-            if (granted && uiActive) {
+            _state.value = _state.value.copy(
+                hasAudioPermission = granted,
+                isBatteryEcoPaused = batteryEcoSuspended,
+                frameId = frameCounter
+            )
+            if (granted && uiActive && !batteryEcoSuspended) {
                 attachInternal(currentSessionId, forceReconnect = true)
             } else if (!granted) {
                 releaseVisualizerOnly()
@@ -205,6 +241,10 @@ class AudioVisualizerEngine(private val context: Context) {
     }
 
     private fun attachInternal(sessionId: Int, forceReconnect: Boolean) {
+        if (batteryEcoSuspended) {
+            pauseVisualizerForBattery()
+            return
+        }
         val granted = hasRecordAudioPermission()
         if (!granted) {
             releaseVisualizerOnly()
@@ -213,6 +253,7 @@ class AudioVisualizerEngine(private val context: Context) {
                 hasAudioPermission = false,
                 attachedSessionId = sessionId,
                 isVisualizerActive = false,
+                isBatteryEcoPaused = false,
                 frameId = frameCounter
             )
             return
@@ -225,6 +266,7 @@ class AudioVisualizerEngine(private val context: Context) {
                 hasAudioPermission = true,
                 attachedSessionId = -1,
                 isVisualizerActive = false,
+                isBatteryEcoPaused = false,
                 frameId = frameCounter
             )
             return
@@ -282,7 +324,7 @@ class AudioVisualizerEngine(private val context: Context) {
                         fft: ByteArray?,
                         samplingRate: Int
                     ) {
-                        if (!uiActive || fft == null || fft.size < 4) return
+                        if (!uiActive || batteryEcoSuspended || fft == null || fft.size < 4) return
                         try {
                             processFftFrame(visualizer, fft, samplingRate)
                         } catch (t: Throwable) {

@@ -386,12 +386,18 @@ fun SettingsTabContent(
     onToggleSmartStereo: (Boolean) -> Unit,
     onToggleAutoVoiceClear: (Boolean) -> Unit,
     onToggleCallVoiceClarity: (Boolean) -> Unit,
+    onToggleAutoBatterySaverBelow20: (Boolean) -> Unit,
+    onToggleBluetoothVolumeMemory: (Boolean) -> Unit,
+    onBluetoothMaxSafetyVolumeChanged: (Int) -> Unit,
+    onRemoveBluetoothDeviceVolume: (String) -> Unit,
+    onClearBluetoothDeviceVolumes: () -> Unit,
     onSpotifyGainOffsetChanged: (Float) -> Unit,
     onSpotifyGainOffsetFinished: (Float) -> Unit,
     onYoutubeGainOffsetChanged: (Float) -> Unit,
     onYoutubeGainOffsetFinished: (Float) -> Unit,
     onResetPerAppGainOffsets: () -> Unit,
     onTileModeChanged: (String) -> Unit,
+    onPinQuickSettingsTile: () -> Unit,
     onAddPackage: (String) -> Unit,
     onRemovePackage: (String) -> Unit,
     onRequestPermissions: () -> Unit,
@@ -420,6 +426,14 @@ fun SettingsTabContent(
     var draggingYoutubeGain by remember { mutableStateOf(false) }
     LaunchedEffect(uiState.settings.youtubeGainOffsetDb) {
         if (!draggingYoutubeGain) localYoutubeGain = uiState.settings.youtubeGainOffsetDb
+    }
+
+    var localBtSafetyCap by remember { mutableFloatStateOf(uiState.settings.bluetoothMaxSafetyVolumePercent.toFloat()) }
+    var draggingBtSafetyCap by remember { mutableStateOf(false) }
+    LaunchedEffect(uiState.settings.bluetoothMaxSafetyVolumePercent) {
+        if (!draggingBtSafetyCap) {
+            localBtSafetyCap = uiState.settings.bluetoothMaxSafetyVolumePercent.toFloat()
+        }
     }
 
     LaunchedEffect(uiState.settings.githubUpdateRepo) {
@@ -500,6 +514,17 @@ fun SettingsTabContent(
                     checked = uiState.settings.callVoiceClarityEnabled,
                     onCheckedChange = onToggleCallVoiceClarity,
                     testTag = "settings_call_voice_clarity_switch"
+                )
+                SettingToggleRow(
+                    title = "🌿 Ahorro de Batería Automático (< 20%)",
+                    subtitle = if (uiState.liveState.isSmartBatteryEcoActive) {
+                        "ACTIVO (${uiState.liveState.batteryPercent}%) · Animaciones RTA y análisis secundarios pausados · Solo DSP activo con consumo mínimo"
+                    } else {
+                        "Batería actual: ${uiState.liveState.batteryPercent}% · Pausa el espectro RTA y análisis secundarios al bajar del 20%, conservando solo el ecualizador DSP"
+                    },
+                    checked = uiState.settings.autoBatterySaverBelow20Enabled,
+                    onCheckedChange = onToggleAutoBatterySaverBelow20,
+                    testTag = "settings_auto_battery_saver_20_switch"
                 )
                 Text(
                     text = "Reconector AudioPlaybackCallback activo · Reconexiones automáticas: ${uiState.dspTelemetry.reconnectionsCount}",
@@ -623,11 +648,140 @@ fun SettingsTabContent(
             }
         }
 
-        // Quick Settings Tile Configuration
+        // Per-Bluetooth Device Automatic Volume Memory + Ear Safety Cap
+        item(key = "settings_bt_volume_memory", contentType = "settings_card") {
+            SettingsCardContainer(title = "Memoria Automática de Volumen Bluetooth") {
+                SettingToggleRow(
+                    title = "Recordar volumen por dispositivo Bluetooth",
+                    subtitle = "Guarda en DataStore el último volumen multimedia (STREAM_MUSIC) de cada audífono o bocina y lo restaura al conectarse.",
+                    checked = uiState.settings.bluetoothVolumeMemoryEnabled,
+                    onCheckedChange = onToggleBluetoothVolumeMemory,
+                    testTag = "settings_bt_volume_memory_switch"
+                )
+
+                val safetyPercentInt = (localBtSafetyCap / 5f).toInt() * 5
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Límite máximo de seguridad auditiva",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "$safetyPercentInt%",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = if (safetyPercentInt <= 85) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.tertiary
+                            }
+                        )
+                    }
+                    Slider(
+                        value = localBtSafetyCap,
+                        onValueChange = { v ->
+                            draggingBtSafetyCap = true
+                            localBtSafetyCap = v
+                        },
+                        onValueChangeFinished = {
+                            draggingBtSafetyCap = false
+                            val snapped = ((localBtSafetyCap / 5f).toInt() * 5).coerceIn(
+                                UserSettings.MIN_BT_SAFETY_VOLUME_PERCENT,
+                                UserSettings.MAX_BT_SAFETY_VOLUME_PERCENT
+                            )
+                            localBtSafetyCap = snapped.toFloat()
+                            onBluetoothMaxSafetyVolumeChanged(snapped)
+                        },
+                        valueRange = UserSettings.MIN_BT_SAFETY_VOLUME_PERCENT.toFloat()..UserSettings.MAX_BT_SAFETY_VOLUME_PERCENT.toFloat(),
+                        steps = 11,
+                        enabled = uiState.settings.bluetoothVolumeMemoryEnabled,
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.primary,
+                            activeTrackColor = MaterialTheme.colorScheme.primary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("bt_max_safety_volume_slider")
+                    )
+                    Text(
+                        text = "Al conectar un Bluetooth, BassAI EQ nunca restaurará un volumen superior a $safetyPercentInt% para proteger tus oídos.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                if (uiState.settings.bluetoothDeviceVolumes.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Dispositivos recordados (${uiState.settings.bluetoothDeviceVolumes.size}):",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                        TextButton(
+                            onClick = onClearBluetoothDeviceVolumes,
+                            modifier = Modifier.testTag("clear_bt_volumes_button")
+                        ) {
+                            Text("Limpiar")
+                        }
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        uiState.settings.bluetoothDeviceVolumes.entries.sortedBy { it.key }.forEach { (devName, volPct) ->
+                            InputChip(
+                                selected = true,
+                                onClick = { onRemoveBluetoothDeviceVolume(devName) },
+                                label = {
+                                    Text(
+                                        text = "$devName · $volPct%",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Bluetooth,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                },
+                                trailingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Olvidar volumen de $devName",
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Conecta tus audífonos o bocina Bluetooth y ajusta el volumen; se guardará automáticamente aquí.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        // Quick Settings Tile Configuration (BassAiQuickTileService)
         item(key = "settings_quick_tile", contentType = "settings_card") {
-            SettingsCardContainer(title = "Mosaico en Ajustes Rápidos (Quick Settings)") {
+            SettingsCardContainer(title = "Panel Rápido de Android (TileService)") {
                 Text(
-                    text = "Añade el mosaico 'BassAI EQ' en tu barra de estado de Android y elige su acción con un toque:",
+                    text = "Añade BassAI EQ a los ajustes rápidos de la barra de notificaciones para alternar Activo / Bypass o ciclar tus perfiles sin abrir la app:",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -638,7 +792,13 @@ fun SettingsTabContent(
                     FilterChip(
                         selected = uiState.settings.tileActionMode == UserSettings.TILE_MODE_TOGGLE_DSP,
                         onClick = { onTileModeChanged(UserSettings.TILE_MODE_TOGGLE_DSP) },
-                        label = { Text("Activar / Apagar DSP") },
+                        label = {
+                            Text(
+                                text = "Activo / Bypass",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         modifier = Modifier
                             .weight(1f)
                             .testTag("tile_mode_toggle")
@@ -646,11 +806,32 @@ fun SettingsTabContent(
                     FilterChip(
                         selected = uiState.settings.tileActionMode == UserSettings.TILE_MODE_CYCLE_PRESET,
                         onClick = { onTileModeChanged(UserSettings.TILE_MODE_CYCLE_PRESET) },
-                        label = { Text("Cambiar Perfil") },
+                        label = {
+                            Text(
+                                text = "Ciclar Perfiles",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         modifier = Modifier
                             .weight(1f)
                             .testTag("tile_mode_cycle")
                     )
+                }
+                FilledTonalButton(
+                    onClick = onPinQuickSettingsTile,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("pin_quick_tile_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Añadir BassAI EQ al Panel Rápido")
                 }
             }
         }
