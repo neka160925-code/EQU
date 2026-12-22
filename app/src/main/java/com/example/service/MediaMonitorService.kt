@@ -38,6 +38,8 @@ import com.example.dsp.AudioTransportType
 import com.example.dsp.AudioVisualizerEngine
 import com.example.dsp.BassToneCalibrator
 import com.example.dsp.BluetoothAudioDetector
+import com.example.dsp.CallAudioModeState
+import com.example.dsp.CallVoiceModeMonitor
 import com.example.dsp.ConnectedAudioDevice
 import com.example.dsp.DspTargetProfile
 import com.example.dsp.DspTelemetry
@@ -76,6 +78,7 @@ data class LiveEngineState(
     val currentUserBandsDb: List<Float> = listOf(7.0f, 6.0f, 3.2f, 0.4f, -1.2f, -0.4f, 0.8f, 1.5f, 1.2f, 0.8f),
     val currentPreAmpOffsetDb: Float = 0f,
     val isAutoVoiceClearActive: Boolean = false,
+    val isCallVoiceClarityActive: Boolean = false,
     val isAnalyzingAi: Boolean = false,
     val aiErrorMessage: String? = null,
     val isOnline: Boolean = false,
@@ -125,6 +128,8 @@ object BassAiEngineHub {
         private set
     lateinit var loudnessMonitor: VolumeLoudnessMonitor
         private set
+    lateinit var callModeMonitor: CallVoiceModeMonitor
+        private set
     lateinit var decisionEngine: HybridDecisionEngine
         private set
 
@@ -150,6 +155,9 @@ object BassAiEngineHub {
     private var latestLoudness: LoudnessState = LoudnessState()
 
     @Volatile
+    private var latestCallState: CallAudioModeState = CallAudioModeState()
+
+    @Volatile
     private var liveExtraBassOverrideDb: Float? = null
     @Volatile
     private var liveStereoWidthOverridePercent: Float? = null
@@ -162,10 +170,16 @@ object BassAiEngineHub {
     @Volatile
     private var savedMusicSnapshot: MusicProfileSnapshot? = null
     @Volatile
+    private var savedCallMusicSnapshot: MusicProfileSnapshot? = null
+    @Volatile
     private var lastTrackContext: TrackMetadataContext? = null
 
     private val VOICE_CLEAR_CURVE_DB: List<Float> =
         listOf(-4.5f, -3.0f, -1.5f, 0.5f, 2.2f, 3.8f, 4.5f, 3.0f, 0.5f, -1.5f)
+
+    // Call vocal intelligibility curve: attenuates <150 Hz rumble and gently lifts 1.5 kHz - 3.5 kHz
+    private val CALL_VOICE_CLARITY_CURVE_DB: List<Float> =
+        listOf(-8.0f, -6.5f, -4.5f, -1.5f, 0.5f, 2.2f, 4.2f, 3.2f, -1.0f, -3.0f)
 
     private var hardwareProfilesCache: List<HardwareProfileEntity> = emptyList()
     private val openAppSessions = LinkedHashMap<Int, String>() // sessionId -> packageName
@@ -176,6 +190,9 @@ object BassAiEngineHub {
 
     private val audioPlaybackCallback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+            if (initialized) {
+                callModeMonitor.checkCurrentModeNow()
+            }
             val mediaActive = configs.orEmpty().any { cfg ->
                 cfg.audioAttributes.usage == AudioAttributes.USAGE_MEDIA
             }
@@ -199,6 +216,7 @@ object BassAiEngineHub {
             visualizerEngine = AudioVisualizerEngine(appContext)
             bluetoothDetector = BluetoothAudioDetector(appContext)
             loudnessMonitor = VolumeLoudnessMonitor(appContext)
+            callModeMonitor = CallVoiceModeMonitor(appContext)
             decisionEngine = HybridDecisionEngine(
                 context = appContext,
                 repository = repository,
@@ -250,6 +268,7 @@ object BassAiEngineHub {
             bluetoothDetector.updateHardwareProfiles(hardwareProfilesCache)
             bluetoothDetector.start()
             loudnessMonitor.start()
+            callModeMonitor.start()
 
             val favorite = repository.getFavoriteDefaultPreset()
             val hasNotifAccess = MediaMonitorService.isNotificationListenerEnabled(appContext)
@@ -279,12 +298,23 @@ object BassAiEngineHub {
                 dspManager.setEnabled(settings.dspEnabled)
                 refreshSessionAttachment()
 
+                // Handle live toggling of "📞 Claridad de Voz en Llamadas (Auto)"
+                if (prev.callVoiceClarityEnabled != settings.callVoiceClarityEnabled) {
+                    if (!settings.callVoiceClarityEnabled && _liveState.value.isCallVoiceClarityActive) {
+                        restorePreCallMusicProfileIfNeeded(smooth = true)
+                        return@collect
+                    } else if (settings.callVoiceClarityEnabled && latestCallState.isInCall && !_liveState.value.isCallVoiceClarityActive) {
+                        activateCallVoiceClarityMode(latestCallState)
+                        return@collect
+                    }
+                }
+
                 // Handle live toggling of "🎙️ Modo Voz Clara Automático"
                 if (prev.autoVoiceClearModeEnabled != settings.autoVoiceClearModeEnabled) {
                     if (!settings.autoVoiceClearModeEnabled && _liveState.value.isAutoVoiceClearActive) {
                         restoreSavedMusicProfileIfNeeded(smooth = true)
                         return@collect
-                    } else if (settings.autoVoiceClearModeEnabled && !_liveState.value.isAutoVoiceClearActive) {
+                    } else if (settings.autoVoiceClearModeEnabled && !_liveState.value.isAutoVoiceClearActive && !_liveState.value.isCallVoiceClarityActive) {
                         val ctx = lastTrackContext
                         if (ctx != null && isSpokenVoiceContent(ctx)) {
                             activateTemporaryVoiceClearMode(ctx)
@@ -307,8 +337,24 @@ object BassAiEngineHub {
                     prev.smartStereoEnabled == settings.smartStereoEnabled &&
                     prev.dynamicLoudnessEnabled == settings.dynamicLoudnessEnabled &&
                     prev.manualPresetId == settings.manualPresetId &&
-                    prev.autoVoiceClearModeEnabled == settings.autoVoiceClearModeEnabled
+                    prev.autoVoiceClearModeEnabled == settings.autoVoiceClearModeEnabled &&
+                    prev.callVoiceClarityEnabled == settings.callVoiceClarityEnabled
                 recomputeHardwareAndDsp(smooth = !onlyGainSliderChanged)
+            }
+        }
+
+        scope.launch {
+            callModeMonitor.state.collect { callState ->
+                latestCallState = callState
+                if (callState.isInCall) {
+                    if (latestSettings.callVoiceClarityEnabled && !_liveState.value.isCallVoiceClarityActive) {
+                        activateCallVoiceClarityMode(callState)
+                    }
+                } else {
+                    if (_liveState.value.isCallVoiceClarityActive) {
+                        restorePreCallMusicProfileIfNeeded(smooth = true)
+                    }
+                }
             }
         }
 
@@ -455,6 +501,11 @@ object BassAiEngineHub {
         )
         lastTrackContext = trackCtx
 
+        // Do not overwrite the active call voice intelligibility curve if a call is in progress
+        if (_liveState.value.isCallVoiceClarityActive) {
+            return
+        }
+
         scope.launch {
             val online = decisionEngine.isInternetAvailable()
             _liveState.value = _liveState.value.copy(
@@ -555,6 +606,51 @@ object BassAiEngineHub {
             )
         } else {
             _liveState.value = _liveState.value.copy(isAutoVoiceClearActive = false)
+        }
+        recomputeHardwareAndDsp(smooth = smooth)
+    }
+
+    private fun activateCallVoiceClarityMode(callState: CallAudioModeState) {
+        val current = _liveState.value
+        if (!current.isCallVoiceClarityActive) {
+            // Preserve the user's pre-call musical profile (if Auto Voice Clear was active, keep its saved music snapshot)
+            savedCallMusicSnapshot = savedMusicSnapshot ?: MusicProfileSnapshot(
+                userBandsDb = current.currentUserBandsDb,
+                preAmpOffsetDb = current.currentPreAmpOffsetDb,
+                activeProfileLabel = current.activeProfileLabel,
+                decisionSource = current.decisionSource,
+                activeCategory = current.activeCategory,
+                decisionReason = current.decisionReason
+            )
+        }
+        _liveState.value = current.copy(
+            activeProfileLabel = "📞 Claridad de Voz (Llamada)",
+            activeCategory = EqCategory.VOCAL_CLEAR,
+            decisionReason = "${callState.modeLabel} activa · Graves <150 Hz atenuados y voz 1.5–3.5 kHz cristalina. Se restaurará tu música al colgar.",
+            currentUserBandsDb = CALL_VOICE_CLARITY_CURVE_DB,
+            currentPreAmpOffsetDb = -3.5f,
+            isCallVoiceClarityActive = true,
+            isAnalyzingAi = false,
+            aiErrorMessage = null
+        )
+        recomputeHardwareAndDsp(smooth = false)
+    }
+
+    private fun restorePreCallMusicProfileIfNeeded(smooth: Boolean) {
+        val snapshot = savedCallMusicSnapshot
+        savedCallMusicSnapshot = null
+        if (snapshot != null) {
+            _liveState.value = _liveState.value.copy(
+                currentUserBandsDb = snapshot.userBandsDb,
+                currentPreAmpOffsetDb = snapshot.preAmpOffsetDb,
+                activeProfileLabel = snapshot.activeProfileLabel,
+                decisionSource = snapshot.decisionSource,
+                activeCategory = snapshot.activeCategory,
+                decisionReason = "Llamada finalizada · Restaurado tu perfil musical/Bluetooth (${snapshot.activeProfileLabel}).",
+                isCallVoiceClarityActive = false
+            )
+        } else {
+            _liveState.value = _liveState.value.copy(isCallVoiceClarityActive = false)
         }
         recomputeHardwareAndDsp(smooth = smooth)
     }
@@ -714,7 +810,9 @@ object BassAiEngineHub {
         val state = _liveState.value
         val hwProfile = state.activeHardwareProfile ?: resolveActiveHardwareProfile(state)
         val headphoneProfile = isHeadphoneHardwareProfile(hwProfile, state.connectedDevice)
-        val effectiveSmartStereo = latestSettings.smartStereoEnabled && !state.isAutoVoiceClearActive
+        val effectiveSmartStereo = latestSettings.smartStereoEnabled &&
+            !state.isAutoVoiceClearActive &&
+            !state.isCallVoiceClarityActive
         dspManager.updateStereoWidthFast(
             widthAmount = clampedPercent / 100f,
             smartStereoEnabled = effectiveSmartStereo,
@@ -926,9 +1024,9 @@ object BassAiEngineHub {
         state: LiveEngineState,
         hwProfile: HardwareProfileEntity?
     ): DspTargetProfile {
-        val isVoiceOverride = state.isAutoVoiceClearActive
-        // During temporary Auto Voice Clear Mode, bypass heavy bass hardware curves & Extra Bass
-        // so spoken vocals stay ultra-crisp, returning cleanly to the assigned Bluetooth profile on music.
+        val isVoiceOverride = state.isAutoVoiceClearActive || state.isCallVoiceClarityActive
+        // During temporary Auto Voice Clear or active Call Voice Clarity Mode, bypass heavy bass hardware curves & Extra Bass
+        // so spoken vocals stay ultra-crisp, returning cleanly to the assigned Bluetooth profile when music resumes or call ends.
         val effectiveHwProfile = if (isVoiceOverride) {
             hardwareProfilesCache.firstOrNull { it.id == HardwareProfileIds.NEUTRAL_CUSTOM }
         } else {
@@ -936,7 +1034,7 @@ object BassAiEngineHub {
         }
         val loudness31 = if (latestSettings.dynamicLoudnessEnabled && !isVoiceOverride) latestLoudness.boost31HzDb else 0f
         val loudness62 = if (latestSettings.dynamicLoudnessEnabled && !isVoiceOverride) latestLoudness.boost62HzDb else 0f
-        val appGainOffset = resolveActiveAppGainOffsetDb(state)
+        val appGainOffset = if (state.isCallVoiceClarityActive) 0f else resolveActiveAppGainOffsetDb(state)
         val headphoneProfile = isHeadphoneHardwareProfile(hwProfile, state.connectedDevice)
         val effectiveExtraBass = if (isVoiceOverride) 0f else (liveExtraBassOverrideDb ?: latestSettings.extraBassDb)
         val effectiveStereoWidth = if (isVoiceOverride) {
@@ -952,7 +1050,7 @@ object BassAiEngineHub {
             preAmpOffsetDb = state.currentPreAmpOffsetDb,
             mbcEnabled = latestSettings.mbcEnabled && !isVoiceOverride,
             limiterEnabled = latestSettings.limiterEnabled,
-            subsonicFilter25HzEnabled = latestSettings.subsonicFilter25HzEnabled,
+            subsonicFilter25HzEnabled = latestSettings.subsonicFilter25HzEnabled || state.isCallVoiceClarityActive,
             smartStereoEnabled = latestSettings.smartStereoEnabled && !isVoiceOverride,
             stereoWidthAmount = effectiveStereoWidth,
             isHeadphoneProfile = headphoneProfile,
@@ -1021,8 +1119,9 @@ class MediaMonitorService : NotificationListenerService() {
     override fun onCreate() {
         super.onCreate()
         BassAiEngineHub.ensureInitialized(applicationContext)
-        // Ensure physical VOLUME_CHANGED_ACTION BroadcastReceiver on STREAM_MUSIC is active inside the audio service
+        // Ensure physical VOLUME_CHANGED_ACTION BroadcastReceiver and AudioManager call-mode listener are active
         BassAiEngineHub.loudnessMonitor.start()
+        BassAiEngineHub.callModeMonitor.start()
         mediaSessionManager = getSystemService(MediaSessionManager::class.java)
 
         // Re-sync controllers whenever monitored package list changes in DataStore

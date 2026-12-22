@@ -217,6 +217,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleCallVoiceClarity(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            preferences.setCallVoiceClarityEnabled(enabled)
+            _snackbarMessage.value = if (enabled) {
+                "📞 Claridad de Voz en Llamadas (Auto) activado · Atenúa <150 Hz y realza 1.5–3.5 kHz en llamadas"
+            } else {
+                "Claridad de Voz en Llamadas desactivado · Perfil musical conservado"
+            }
+        }
+    }
+
     fun setSpotifyGainOffsetDb(db: Float) {
         val clamped = db.coerceIn(-6f, 6f)
         BassAiEngineHub.updatePerAppGainLive(isSpotify = true, db = clamped)

@@ -30,6 +30,7 @@ data class UserSettings(
     val smartStereoEnabled: Boolean = true,
     val stereoWidthPercent: Float = 50f,
     val autoVoiceClearModeEnabled: Boolean = true,
+    val callVoiceClarityEnabled: Boolean = true,
     val spotifyGainOffsetDb: Float = 0.0f,
     val youtubeGainOffsetDb: Float = 0.0f,
     val onboardingCompleted: Boolean = false,
@@ -63,6 +64,7 @@ class UserPreferencesRepository(private val context: Context) {
         val SMART_STEREO_ENABLED = booleanPreferencesKey("smart_stereo_enabled")
         val STEREO_WIDTH_PERCENT = floatPreferencesKey("stereo_width_percent")
         val AUTO_VOICE_CLEAR_ENABLED = booleanPreferencesKey("auto_voice_clear_enabled")
+        val CALL_VOICE_CLARITY_ENABLED = booleanPreferencesKey("call_voice_clarity_enabled")
         val SPOTIFY_GAIN_OFFSET_DB = floatPreferencesKey("spotify_gain_offset_db")
         val YOUTUBE_GAIN_OFFSET_DB = floatPreferencesKey("youtube_gain_offset_db")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
@@ -87,6 +89,7 @@ class UserPreferencesRepository(private val context: Context) {
             smartStereoEnabled = prefs[Keys.SMART_STEREO_ENABLED] ?: true,
             stereoWidthPercent = (prefs[Keys.STEREO_WIDTH_PERCENT] ?: 50f).coerceIn(0f, 100f),
             autoVoiceClearModeEnabled = prefs[Keys.AUTO_VOICE_CLEAR_ENABLED] ?: true,
+            callVoiceClarityEnabled = prefs[Keys.CALL_VOICE_CLARITY_ENABLED] ?: true,
             spotifyGainOffsetDb = prefs[Keys.SPOTIFY_GAIN_OFFSET_DB] ?: 0.0f,
             youtubeGainOffsetDb = prefs[Keys.YOUTUBE_GAIN_OFFSET_DB] ?: 0.0f,
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
@@ -146,6 +149,10 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setAutoVoiceClearModeEnabled(enabled: Boolean) {
         context.bassAiDataStore.edit { it[Keys.AUTO_VOICE_CLEAR_ENABLED] = enabled }
+    }
+
+    suspend fun setCallVoiceClarityEnabled(enabled: Boolean) {
+        context.bassAiDataStore.edit { it[Keys.CALL_VOICE_CLARITY_ENABLED] = enabled }
     }
 
     suspend fun setSpotifyGainOffsetDb(db: Float) {

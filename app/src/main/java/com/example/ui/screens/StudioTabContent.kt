@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.PhoneInTalk
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.RecordVoiceOver
@@ -110,6 +111,7 @@ fun StudioTabContent(
     onToggleDynamicLoudness: (Boolean) -> Unit,
     onToggleSubsonicFilter25Hz: (Boolean) -> Unit,
     onToggleAutoVoiceClear: (Boolean) -> Unit,
+    onToggleCallVoiceClarity: (Boolean) -> Unit,
     onSelectCalibrationFrequency: (Int) -> Unit,
     onPlayCalibrationTone: (Int) -> Unit,
     onStopCalibrationTone: () -> Unit,
@@ -184,6 +186,12 @@ fun StudioTabContent(
                     assignedBluetoothProfileName = uiState.liveState.activeHardwareProfile?.name ?: "Perfil Bluetooth",
                     onToggle = onToggleAutoVoiceClear
                 )
+                CallVoiceClarityToggleCard(
+                    enabled = uiState.settings.callVoiceClarityEnabled,
+                    isCallClarityActive = uiState.liveState.isCallVoiceClarityActive,
+                    assignedBluetoothProfileName = uiState.liveState.activeHardwareProfile?.name ?: "Perfil Bluetooth",
+                    onToggle = onToggleCallVoiceClarity
+                )
             }
         }
 
@@ -244,7 +252,7 @@ fun StudioTabContent(
                 extraBassDb = uiState.settings.extraBassDb,
                 stereoWidthPercent = uiState.settings.stereoWidthPercent,
                 smartStereoEnabled = uiState.settings.smartStereoEnabled,
-                isVoiceClearActive = uiState.liveState.isAutoVoiceClearActive,
+                isVoiceClearActive = uiState.liveState.isAutoVoiceClearActive || uiState.liveState.isCallVoiceClarityActive,
                 onBandChanged = onBandChanged,
                 onBandChangeFinished = onBandChangeFinished,
                 onSubBassKnobChanged = onSubBassKnobChanged,
@@ -1177,6 +1185,92 @@ private fun AutoVoiceClearToggleCard(
                     checkedTrackColor = activeAccent
                 ),
                 modifier = Modifier.testTag("studio_auto_voice_clear_switch")
+            )
+        }
+    }
+}
+
+@Composable
+private fun CallVoiceClarityToggleCard(
+    enabled: Boolean,
+    isCallClarityActive: Boolean,
+    assignedBluetoothProfileName: String,
+    onToggle: (Boolean) -> Unit
+) {
+    val activeAccent = if (isCallClarityActive) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.secondary
+    }
+
+    Surface(
+        color = when {
+            isCallClarityActive -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.52f)
+            enabled -> MaterialTheme.colorScheme.surfaceContainerLow
+            else -> MaterialTheme.colorScheme.surface
+        },
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                when {
+                    isCallClarityActive -> MaterialTheme.colorScheme.primary.copy(alpha = 0.80f)
+                    enabled -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
+                    else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                },
+                MaterialTheme.shapes.medium
+            )
+            .clickable { onToggle(!enabled) }
+            .testTag("studio_call_voice_clarity_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.PhoneInTalk,
+                contentDescription = null,
+                tint = if (enabled) activeAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(22.dp)
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "📞 Claridad de Voz en Llamadas (Auto)",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = when {
+                        isCallClarityActive ->
+                            "EN LLAMADA · Graves <150 Hz atenuados y voz 1.5–3.5 kHz cristalina (restaurará $assignedBluetoothProfileName al colgar)"
+                        enabled ->
+                            "Detecta llamadas telefónicas/VoIP (atenúa <150 Hz · realza 1.5–3.5 kHz) y restaura tu música al colgar"
+                        else ->
+                            "Desactivado · Sin cambio automático de perfil en llamadas"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isCallClarityActive) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = onToggle,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                    checkedTrackColor = activeAccent
+                ),
+                modifier = Modifier.testTag("studio_call_voice_clarity_switch")
             )
         }
     }

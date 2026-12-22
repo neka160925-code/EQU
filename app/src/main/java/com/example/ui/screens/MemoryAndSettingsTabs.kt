@@ -385,6 +385,7 @@ fun SettingsTabContent(
     onToggleDynamicLoudness: (Boolean) -> Unit,
     onToggleSmartStereo: (Boolean) -> Unit,
     onToggleAutoVoiceClear: (Boolean) -> Unit,
+    onToggleCallVoiceClarity: (Boolean) -> Unit,
     onSpotifyGainOffsetChanged: (Float) -> Unit,
     onSpotifyGainOffsetFinished: (Float) -> Unit,
     onYoutubeGainOffsetChanged: (Float) -> Unit,
@@ -492,6 +493,13 @@ fun SettingsTabContent(
                     checked = uiState.settings.autoVoiceClearModeEnabled,
                     onCheckedChange = onToggleAutoVoiceClear,
                     testTag = "settings_auto_voice_clear_switch"
+                )
+                SettingToggleRow(
+                    title = "📞 Claridad de Voz en Llamadas (Auto)",
+                    subtitle = "En llamadas/VoIP atenúa graves <150 Hz y realza 1.5–3.5 kHz; al colgar restaura automáticamente tu música",
+                    checked = uiState.settings.callVoiceClarityEnabled,
+                    onCheckedChange = onToggleCallVoiceClarity,
+                    testTag = "settings_call_voice_clarity_switch"
                 )
                 Text(
                     text = "Reconector AudioPlaybackCallback activo · Reconexiones automáticas: ${uiState.dspTelemetry.reconnectionsCount}",
