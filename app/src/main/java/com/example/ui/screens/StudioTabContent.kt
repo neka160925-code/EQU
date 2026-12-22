@@ -28,23 +28,29 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BluetoothAudio
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Speaker
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -70,25 +76,34 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.local.EqPresetEntity
 import com.example.data.model.DecisionSource
 import com.example.dsp.AudioTransportType
+import com.example.dsp.BassToneCalibrator
 import com.example.dsp.SpectrumMeterState
+import com.example.dsp.ToneCalibrationState
 import com.example.ui.BassAiUiState
 import com.example.ui.components.TenBandEqualizerDeck
 import com.example.ui.components.bassReactiveAccentColor
 import com.example.ui.components.computeBassIntensity
 import kotlinx.coroutines.flow.StateFlow
+import java.util.Locale
 
 @Composable
 fun StudioTabContent(
     uiState: BassAiUiState,
     spectrumFlow: StateFlow<SpectrumMeterState>,
+    toneCalibrationFlow: StateFlow<ToneCalibrationState>,
     onToggleDsp: (Boolean) -> Unit,
     onToggleStrictOffline: (Boolean) -> Unit,
     onToggleDynamicLoudness: (Boolean) -> Unit,
+    onToggleSubsonicFilter25Hz: (Boolean) -> Unit,
     onToggleAutoVoiceClear: (Boolean) -> Unit,
+    onSelectCalibrationFrequency: (Int) -> Unit,
+    onPlayCalibrationTone: (Int) -> Unit,
+    onStopCalibrationTone: () -> Unit,
     onRefreshBluetooth: () -> Unit,
     onSelectPreset: (Long?) -> Unit,
     onBandChanged: (Int, Float) -> Unit,
@@ -133,9 +148,13 @@ fun StudioTabContent(
             }
         }
 
-        // 2. Strict Offline, Fletcher-Munson Loudness & Automatic Voice Clear Quick Switches
+        // 2. Strict Offline, Subsonic 25 Hz Filter, Fletcher-Munson Loudness & Auto Voice Clear Quick Switches
         item(key = "studio_quick_toggles", contentType = "quick_toggles") {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SubsonicFilter25HzToggleCard(
+                    enabled = uiState.settings.subsonicFilter25HzEnabled,
+                    onToggle = onToggleSubsonicFilter25Hz
+                )
                 StrictOfflineToggleCard(
                     strictOffline = uiState.settings.strictOfflineMode,
                     isOnline = uiState.liveState.isOnline,
@@ -227,6 +246,16 @@ fun StudioTabContent(
                 onRequestAudioPermission = onRequestAudioPermission,
                 onResetFlat = onResetFlat,
                 onSavePresetClick = onOpenSavePresetDialog
+            )
+        }
+
+        // 5b. Clean 3-Second Bass Sine Wave Calibrator (35 Hz / 55 Hz / 80 Hz / 120 Hz)
+        item(key = "studio_bass_calibrator", contentType = "bass_calibrator") {
+            BassFrequencyCalibratorCard(
+                toneCalibrationFlow = toneCalibrationFlow,
+                onSelectFrequency = onSelectCalibrationFrequency,
+                onPlayTone = onPlayCalibrationTone,
+                onStopTone = onStopCalibrationTone
             )
         }
 
@@ -890,6 +919,260 @@ private fun AutoVoiceClearToggleCard(
                 ),
                 modifier = Modifier.testTag("studio_auto_voice_clear_switch")
             )
+        }
+    }
+}
+
+@Composable
+private fun SubsonicFilter25HzToggleCard(
+    enabled: Boolean,
+    onToggle: (Boolean) -> Unit
+) {
+    val activeAccent = MaterialTheme.colorScheme.primary
+    Surface(
+        color = if (enabled) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.34f)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                if (enabled) {
+                    activeAccent.copy(alpha = 0.58f)
+                } else {
+                    MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                },
+                MaterialTheme.shapes.medium
+            )
+            .clickable { onToggle(!enabled) }
+            .testTag("studio_subsonic_25hz_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Shield,
+                contentDescription = null,
+                tint = if (enabled) activeAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(22.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "🛡️ Filtro Subsónico (25 Hz)",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = if (enabled) {
+                        "Activo · Corta infrasonidos <25 Hz (-12 dB) antes del Sub-Bass para bajos limpios sin vibración sucia"
+                    } else {
+                        "Desactivado · Permite paso completo de frecuencias infrasónicas <25 Hz"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = onToggle,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                    checkedTrackColor = activeAccent
+                ),
+                modifier = Modifier.testTag("studio_subsonic_25hz_switch")
+            )
+        }
+    }
+}
+
+/**
+ * Isolated Studio Bass Calibration Sine Generator (35 Hz / 55 Hz / 80 Hz / 120 Hz for 3 seconds).
+ * Collects [toneCalibrationFlow] inside its own scope so progress ticks never recompose the EQ deck.
+ */
+@Composable
+private fun BassFrequencyCalibratorCard(
+    toneCalibrationFlow: StateFlow<ToneCalibrationState>,
+    onSelectFrequency: (Int) -> Unit,
+    onPlayTone: (Int) -> Unit,
+    onStopTone: () -> Unit
+) {
+    val calibrationState by toneCalibrationFlow.collectAsStateWithLifecycle()
+    val accentColor = if (calibrationState.isPlaying) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.secondary
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.large,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                accentColor.copy(alpha = if (calibrationState.isPlaying) 0.7f else 0.4f),
+                MaterialTheme.shapes.large
+            )
+            .testTag("bass_calibrator_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Calibrador de Graves (Tono Seno · 3 s)",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Genera una onda seno limpia para calibrar respuesta de audífonos y bocinas",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            // Selectable bass test frequencies: 35 Hz, 55 Hz, 80 Hz, 120 Hz
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                BassToneCalibrator.SUPPORTED_FREQUENCIES_HZ.forEach { freqHz ->
+                    val selected = calibrationState.selectedFrequencyHz == freqHz
+                    val isPlayingThis = calibrationState.isPlaying && calibrationState.activeFrequencyHz == freqHz
+                    FilterChip(
+                        selected = selected || isPlayingThis,
+                        onClick = {
+                            onSelectFrequency(freqHz)
+                            if (calibrationState.isPlaying) {
+                                onPlayTone(freqHz)
+                            }
+                        },
+                        label = {
+                            Text(
+                                text = "$freqHz Hz",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (selected || isPlayingThis) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = if (isPlayingThis) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            },
+                            selectedLabelColor = if (isPlayingThis) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.secondary
+                            }
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("bass_tone_chip_$freqHz")
+                    )
+                }
+            }
+
+            if (calibrationState.isPlaying) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Emitiendo seno puro de ${calibrationState.activeFrequencyHz ?: calibrationState.selectedFrequencyHz} Hz...",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = String.format(Locale.US, "%.1f s", calibrationState.remainingSeconds),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    LinearProgressIndicator(
+                        progress = { calibrationState.progress },
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(4.dp))
+                            .testTag("bass_tone_progress")
+                    )
+                }
+            }
+
+            Button(
+                onClick = {
+                    if (calibrationState.isPlaying) {
+                        onStopTone()
+                    } else {
+                        onPlayTone(calibrationState.selectedFrequencyHz)
+                    }
+                },
+                colors = if (calibrationState.isPlaying) {
+                    ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                } else {
+                    ButtonDefaults.buttonColors()
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("play_bass_tone_button")
+            ) {
+                Icon(
+                    imageVector = if (calibrationState.isPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                    contentDescription = if (calibrationState.isPlaying) {
+                        "Detener tono de calibración"
+                    } else {
+                        "Probar frecuencia de graves"
+                    },
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (calibrationState.isPlaying) {
+                        "Detener Tono (${calibrationState.activeFrequencyHz ?: calibrationState.selectedFrequencyHz} Hz)"
+                    } else {
+                        "🎛️ Probar Frecuencia de Graves (${calibrationState.selectedFrequencyHz} Hz · 3 s)"
+                    }
+                )
+            }
         }
     }
 }

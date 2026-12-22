@@ -25,6 +25,7 @@ data class UserSettings(
     val extraBassDb: Float = 2.0f,
     val mbcEnabled: Boolean = true,
     val limiterEnabled: Boolean = true,
+    val subsonicFilter25HzEnabled: Boolean = true,
     val dynamicLoudnessEnabled: Boolean = true,
     val smartStereoEnabled: Boolean = true,
     val stereoWidthPercent: Float = 50f,
@@ -57,6 +58,7 @@ class UserPreferencesRepository(private val context: Context) {
         val EXTRA_BASS_DB = floatPreferencesKey("extra_bass_db")
         val MBC_ENABLED = booleanPreferencesKey("mbc_enabled")
         val LIMITER_ENABLED = booleanPreferencesKey("limiter_enabled")
+        val SUBSONIC_FILTER_25HZ_ENABLED = booleanPreferencesKey("subsonic_filter_25hz_enabled")
         val DYNAMIC_LOUDNESS_ENABLED = booleanPreferencesKey("dynamic_loudness_enabled")
         val SMART_STEREO_ENABLED = booleanPreferencesKey("smart_stereo_enabled")
         val STEREO_WIDTH_PERCENT = floatPreferencesKey("stereo_width_percent")
@@ -80,6 +82,7 @@ class UserPreferencesRepository(private val context: Context) {
             extraBassDb = prefs[Keys.EXTRA_BASS_DB] ?: 2.0f,
             mbcEnabled = prefs[Keys.MBC_ENABLED] ?: true,
             limiterEnabled = prefs[Keys.LIMITER_ENABLED] ?: true,
+            subsonicFilter25HzEnabled = prefs[Keys.SUBSONIC_FILTER_25HZ_ENABLED] ?: true,
             dynamicLoudnessEnabled = prefs[Keys.DYNAMIC_LOUDNESS_ENABLED] ?: true,
             smartStereoEnabled = prefs[Keys.SMART_STEREO_ENABLED] ?: true,
             stereoWidthPercent = (prefs[Keys.STEREO_WIDTH_PERCENT] ?: 50f).coerceIn(0f, 100f),
@@ -123,6 +126,10 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setLimiterEnabled(enabled: Boolean) {
         context.bassAiDataStore.edit { it[Keys.LIMITER_ENABLED] = enabled }
+    }
+
+    suspend fun setSubsonicFilter25HzEnabled(enabled: Boolean) {
+        context.bassAiDataStore.edit { it[Keys.SUBSONIC_FILTER_25HZ_ENABLED] = enabled }
     }
 
     suspend fun setDynamicLoudnessEnabled(enabled: Boolean) {

@@ -56,6 +56,7 @@ data class DspTargetProfile(
     val preAmpOffsetDb: Float,
     val mbcEnabled: Boolean,
     val limiterEnabled: Boolean,
+    val subsonicFilter25HzEnabled: Boolean = true,
     val smartStereoEnabled: Boolean = true,
     val stereoWidthAmount: Float = 0.5f, // 0.0f..1.0f continuous 3D soundstage width (2kHz-8kHz)
     val isHeadphoneProfile: Boolean = true,
@@ -80,6 +81,7 @@ data class DspTelemetry(
     val mbcLowBandActive: Boolean = true,
     val mbcLowThresholdDb: Float = -16.0f,
     val mbcLowRatio: Float = 3.2f,
+    val subsonicFilter25HzActive: Boolean = true,
     val highPassSubsonicActive: Boolean = false,
     val limiterThresholdDb: Float = -1.0f,
     val limiterRatio: Float = 10.0f,
@@ -102,6 +104,8 @@ class AudioDspManager {
     private var currentMbcPostGainDb = 0f
 
     // Pre-allocated reusable EqBand handles for zero-glitch live slider updates
+    // Band 0 = dedicated <25 Hz infrasonic high-pass cut; Bands 1..10 = 10-band graphic EQ (31 Hz..16 kHz)
+    private val reusableSubsonic25HzBand = DynamicsProcessing.EqBand(true, SUBSONIC_CUTOFF_HZ, SUBSONIC_CUT_GAIN_DB)
     private val reusablePreEqBands = Array(10) { idx ->
         DynamicsProcessing.EqBand(true, EQ_FREQUENCIES_HZ[idx], 0f)
     }
@@ -306,11 +310,14 @@ class AudioDspManager {
             if (dp != null) {
                 try {
                     dp.setInputGainAllChannelsTo(targetInputGain)
+                    reusableSubsonic25HzBand.gain = if (target.subsonicFilter25HzEnabled) SUBSONIC_CUT_GAIN_DB else 0f
+                    dp.setPreEqBandAllChannelsTo(0, reusableSubsonic25HzBand)
                     for (bandIdx in changedIndices) {
                         if (bandIdx in 0..9) {
                             val band = reusablePreEqBands[bandIdx]
                             band.gain = currentBands[bandIdx]
-                            dp.setPreEqBandAllChannelsTo(bandIdx, band)
+                            // Offset +1 because PreEq Band 0 is reserved for the <25 Hz infrasonic high-pass cut
+                            dp.setPreEqBandAllChannelsTo(bandIdx + 1, band)
                         }
                     }
                 } catch (t: Throwable) {
@@ -336,10 +343,30 @@ class AudioDspManager {
             appliedBandsDb = currentBands.toList(),
             inputGainDb = targetInputGain,
             activeAppGainOffsetDb = target.appGainOffsetDb,
+            subsonicFilter25HzActive = target.subsonicFilter25HzEnabled,
             loudnessBoostDb = effectiveLoudnessDisplay,
             volumePercent = target.volumePercent,
             isTransitioning = false
         )
+    }
+
+    /**
+     * Zero-glitch toggle for the <25 Hz intelligent subsonic high-pass cut band (PreEq Band 0).
+     */
+    fun updateSubsonicFilter25HzFast(enabled: Boolean) {
+        lastTarget = lastTarget?.copy(subsonicFilter25HzEnabled = enabled)
+        synchronized(lock) {
+            val dp = dynamicsProcessing
+            if (dp != null) {
+                try {
+                    reusableSubsonic25HzBand.gain = if (enabled) SUBSONIC_CUT_GAIN_DB else 0f
+                    dp.setPreEqBandAllChannelsTo(0, reusableSubsonic25HzBand)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Failed fast <25 Hz subsonic filter update: ${t.message}")
+                }
+            }
+        }
+        _telemetry.value = _telemetry.value.copy(subsonicFilter25HzActive = enabled)
     }
 
     /**
@@ -466,6 +493,7 @@ class AudioDspManager {
             pushParametersToHardware(
                 bands = currentBands,
                 inputGainDb = currentInputGainDb,
+                subsonicFilter25HzEnabled = target.subsonicFilter25HzEnabled,
                 mbcEnabled = mbcActive,
                 mbcThresholdDb = mbcThreshold,
                 mbcRatio = mbcRatio,
@@ -486,6 +514,7 @@ class AudioDspManager {
                 mbcLowBandActive = mbcActive,
                 mbcLowThresholdDb = mbcThreshold,
                 mbcLowRatio = mbcRatio,
+                subsonicFilter25HzActive = target.subsonicFilter25HzEnabled,
                 highPassSubsonicActive = target.hardwareProfile?.highPassCut31Hz == true,
                 limiterThresholdDb = -1.0f,
                 limiterRatio = 10.0f,
@@ -523,6 +552,7 @@ class AudioDspManager {
                 pushParametersToHardware(
                     bands = interpBands,
                     inputGainDb = interpInputGain,
+                    subsonicFilter25HzEnabled = target.subsonicFilter25HzEnabled,
                     mbcEnabled = mbcActive,
                     mbcThresholdDb = mbcThreshold,
                     mbcRatio = mbcRatio,
@@ -544,6 +574,7 @@ class AudioDspManager {
                     mbcLowBandActive = mbcActive,
                     mbcLowThresholdDb = mbcThreshold,
                     mbcLowRatio = mbcRatio,
+                    subsonicFilter25HzActive = target.subsonicFilter25HzEnabled,
                     highPassSubsonicActive = target.hardwareProfile?.highPassCut31Hz == true,
                     limiterThresholdDb = -1.0f,
                     limiterRatio = 10.0f,
@@ -561,7 +592,7 @@ class AudioDspManager {
             DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
             2,    // Independent Left (0) & Right (1) channels
             true, // PreEq in use
-            10,   // 10-band PreEq
+            11,   // 11-band PreEq: Band 0 = <25 Hz infrasonic high-pass cut; Bands 1..10 = 31 Hz .. 16 kHz
             true, // MBC in use
             3,    // 3-band MBC (Low <120Hz centered, Mid 120-4000Hz, High >4000Hz)
             true, // PostEq in use for Smart Stereo 2 kHz - 8 kHz headphone spatial aperture
@@ -569,10 +600,12 @@ class AudioDspManager {
             true  // Limiter in use
         )
 
-        val preEq = DynamicsProcessing.Eq(true, true, 10)
+        val preEq = DynamicsProcessing.Eq(true, true, 11)
+        // Band 0: Dedicated <25 Hz infrasonic high-pass cut before Sub-Bass boost
+        preEq.setBand(0, DynamicsProcessing.EqBand(true, SUBSONIC_CUTOFF_HZ, SUBSONIC_CUT_GAIN_DB))
         for (i in 0 until 10) {
             val cutoffHz = EQ_FREQUENCIES_HZ[i]
-            preEq.setBand(i, DynamicsProcessing.EqBand(true, cutoffHz, 0f))
+            preEq.setBand(i + 1, DynamicsProcessing.EqBand(true, cutoffHz, 0f))
         }
         builder.setPreEqByChannelIndex(0, preEq)
         builder.setPreEqByChannelIndex(1, preEq)
@@ -662,6 +695,7 @@ class AudioDspManager {
     private fun pushParametersToHardware(
         bands: FloatArray,
         inputGainDb: Float,
+        subsonicFilter25HzEnabled: Boolean,
         mbcEnabled: Boolean,
         mbcThresholdDb: Float,
         mbcRatio: Float,
@@ -677,12 +711,15 @@ class AudioDspManager {
                 dp.setInputGainbyChannel(0, inputGainDb)
                 dp.setInputGainbyChannel(1, inputGainDb)
 
-                val preEqLeft = DynamicsProcessing.Eq(true, true, 10)
-                val preEqRight = DynamicsProcessing.Eq(true, true, 10)
+                val preEqLeft = DynamicsProcessing.Eq(true, true, 11)
+                val preEqRight = DynamicsProcessing.Eq(true, true, 11)
+                val subsonicGain = if (subsonicFilter25HzEnabled) SUBSONIC_CUT_GAIN_DB else 0f
+                preEqLeft.setBand(0, DynamicsProcessing.EqBand(true, SUBSONIC_CUTOFF_HZ, subsonicGain))
+                preEqRight.setBand(0, DynamicsProcessing.EqBand(true, SUBSONIC_CUTOFF_HZ, subsonicGain))
                 for (i in 0 until 10) {
                     val gain = bands[i]
-                    preEqLeft.setBand(i, DynamicsProcessing.EqBand(true, EQ_FREQUENCIES_HZ[i], gain))
-                    preEqRight.setBand(i, DynamicsProcessing.EqBand(true, EQ_FREQUENCIES_HZ[i], gain))
+                    preEqLeft.setBand(i + 1, DynamicsProcessing.EqBand(true, EQ_FREQUENCIES_HZ[i], gain))
+                    preEqRight.setBand(i + 1, DynamicsProcessing.EqBand(true, EQ_FREQUENCIES_HZ[i], gain))
                 }
                 dp.setPreEqByChannelIndex(0, preEqLeft)
                 dp.setPreEqByChannelIndex(1, preEqRight)
@@ -778,6 +815,9 @@ class AudioDspManager {
     }
 
     companion object {
+        const val SUBSONIC_CUTOFF_HZ: Float = 25f
+        const val SUBSONIC_CUT_GAIN_DB: Float = -12.0f
+
         val FACTORY_LIBERTY_4_NC = FactoryHardwareProfile(
             id = HardwareProfileIds.SOUNDCORE_LIBERTY_4_NC,
             name = "Soundcore Liberty 4 NC",

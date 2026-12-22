@@ -381,6 +381,7 @@ fun SettingsTabContent(
     onToggleGlobalFallback: (Boolean) -> Unit,
     onToggleMbc: (Boolean) -> Unit,
     onToggleLimiter: (Boolean) -> Unit,
+    onToggleSubsonicFilter25Hz: (Boolean) -> Unit,
     onToggleDynamicLoudness: (Boolean) -> Unit,
     onToggleSmartStereo: (Boolean) -> Unit,
     onToggleAutoVoiceClear: (Boolean) -> Unit,
@@ -466,6 +467,13 @@ fun SettingsTabContent(
                     checked = uiState.settings.limiterEnabled,
                     onCheckedChange = onToggleLimiter,
                     testTag = "settings_limiter_switch"
+                )
+                SettingToggleRow(
+                    title = "🛡️ Filtro Subsónico (25 Hz)",
+                    subtitle = "Atenúa frecuencias infrasónicas <25 Hz antes del refuerzo Sub-Bass para bajos más limpios sin vibración sucia",
+                    checked = uiState.settings.subsonicFilter25HzEnabled,
+                    onCheckedChange = onToggleSubsonicFilter25Hz,
+                    testTag = "settings_subsonic_25hz_switch"
                 )
                 SettingToggleRow(
                     title = "Loudness Adaptativo (Fletcher-Munson · ${uiState.dspTelemetry.volumePercent}%)",

@@ -36,12 +36,14 @@ import com.example.dsp.AudioDspManager
 import com.example.dsp.AudioSessionReceiver
 import com.example.dsp.AudioTransportType
 import com.example.dsp.AudioVisualizerEngine
+import com.example.dsp.BassToneCalibrator
 import com.example.dsp.BluetoothAudioDetector
 import com.example.dsp.ConnectedAudioDevice
 import com.example.dsp.DspTargetProfile
 import com.example.dsp.DspTelemetry
 import com.example.dsp.LoudnessState
 import com.example.dsp.SpectrumMeterState
+import com.example.dsp.ToneCalibrationState
 import com.example.dsp.VolumeLoudnessMonitor
 import com.example.widget.BassAiAppWidgetProvider
 import kotlinx.coroutines.CoroutineScope
@@ -126,6 +128,8 @@ object BassAiEngineHub {
     lateinit var decisionEngine: HybridDecisionEngine
         private set
 
+    val toneCalibrator: BassToneCalibrator = BassToneCalibrator()
+
     private val _liveState = MutableStateFlow(LiveEngineState())
     val liveState: StateFlow<LiveEngineState> = _liveState.asStateFlow()
 
@@ -134,6 +138,9 @@ object BassAiEngineHub {
 
     val spectrumState: StateFlow<SpectrumMeterState>
         get() = visualizerEngine.state
+
+    val toneCalibrationState: StateFlow<ToneCalibrationState>
+        get() = toneCalibrator.state
 
     @Volatile
     var latestSettings: UserSettings = UserSettings()
@@ -286,11 +293,17 @@ object BassAiEngineHub {
                     }
                 }
 
+                // Fast zero-glitch update when toggling <25 Hz subsonic filter
+                if (prev.subsonicFilter25HzEnabled != settings.subsonicFilter25HzEnabled) {
+                    dspManager.updateSubsonicFilter25HzFast(settings.subsonicFilter25HzEnabled)
+                }
+
                 // Avoid redundant 1-second smooth ramp when only slider-persisted gains just landed in DataStore
                 val onlyGainSliderChanged = prev.dspEnabled == settings.dspEnabled &&
                     prev.selectedHardwareProfileId == settings.selectedHardwareProfileId &&
                     prev.mbcEnabled == settings.mbcEnabled &&
                     prev.limiterEnabled == settings.limiterEnabled &&
+                    prev.subsonicFilter25HzEnabled == settings.subsonicFilter25HzEnabled &&
                     prev.smartStereoEnabled == settings.smartStereoEnabled &&
                     prev.dynamicLoudnessEnabled == settings.dynamicLoudnessEnabled &&
                     prev.manualPresetId == settings.manualPresetId &&
@@ -749,6 +762,10 @@ object BassAiEngineHub {
         dspManager.setMomentaryBypass(bypassed)
     }
 
+    fun setSubsonicFilter25HzLive(enabled: Boolean) {
+        dspManager.updateSubsonicFilter25HzFast(enabled)
+    }
+
     fun setVisualizerUiActive(active: Boolean) {
         if (!initialized) return
         visualizerEngine.setUiActive(active, _liveState.value.activeAudioSessionId)
@@ -935,6 +952,7 @@ object BassAiEngineHub {
             preAmpOffsetDb = state.currentPreAmpOffsetDb,
             mbcEnabled = latestSettings.mbcEnabled && !isVoiceOverride,
             limiterEnabled = latestSettings.limiterEnabled,
+            subsonicFilter25HzEnabled = latestSettings.subsonicFilter25HzEnabled,
             smartStereoEnabled = latestSettings.smartStereoEnabled && !isVoiceOverride,
             stereoWidthAmount = effectiveStereoWidth,
             isHeadphoneProfile = headphoneProfile,

@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -240,6 +242,7 @@ fun EqResponseCurveCanvas(
     appliedBandsDb: List<Float>,
     spectrumFlow: StateFlow<SpectrumMeterState>,
     mbcLowActive: Boolean,
+    subsonicFilter25HzActive: Boolean,
     highPassSubsonicActive: Boolean,
     smartStereoActive: Boolean,
     isEnabled: Boolean,
@@ -298,13 +301,23 @@ fun EqResponseCurveCanvas(
             val w = size.width
             val h = size.height
 
-            // Subsonic Filter Zone (<45 Hz)
+            // Subsonic Filter Zone (<25 Hz intelligent cut or <45 Hz speaker protection)
             val subsonicWidth = w * 0.13f
-            val subsonicColor = if (highPassSubsonicActive) errorColor else primaryColor
+            val subsonicColor = when {
+                highPassSubsonicActive -> errorColor
+                subsonicFilter25HzActive -> secondaryColor
+                else -> primaryColor
+            }
             drawRect(
                 brush = Brush.horizontalGradient(
                     colors = listOf(
-                        subsonicColor.copy(alpha = if (highPassSubsonicActive) 0.24f else 0.12f),
+                        subsonicColor.copy(
+                            alpha = when {
+                                highPassSubsonicActive -> 0.24f
+                                subsonicFilter25HzActive -> 0.20f
+                                else -> 0.08f
+                            }
+                        ),
                         Color.Transparent
                     ),
                     startX = 0f,
@@ -495,15 +508,24 @@ fun EqResponseCurveCanvas(
         }
 
         // Top-Left Subsonic Zone Badge
+        val subsonicBadgeColor = when {
+            highPassSubsonicActive -> errorColor
+            subsonicFilter25HzActive -> secondaryColor
+            else -> primaryColor
+        }
         Surface(
-            color = (if (highPassSubsonicActive) errorColor else primaryColor).copy(alpha = 0.16f),
+            color = subsonicBadgeColor.copy(alpha = 0.16f),
             shape = RoundedCornerShape(6.dp),
             modifier = Modifier.align(Alignment.TopStart)
         ) {
             Text(
-                text = if (highPassSubsonicActive) "SUBSÓNICO <45 Hz CORTE" else "BAJOS <120 Hz MONO",
+                text = when {
+                    highPassSubsonicActive -> "SUBSÓNICO <45 Hz CORTE"
+                    subsonicFilter25HzActive -> "FILTRO <25 Hz ACTIVO"
+                    else -> "BAJOS <120 Hz MONO"
+                },
                 style = MaterialTheme.typography.labelSmall,
-                color = if (highPassSubsonicActive) errorColor else primaryColor,
+                color = subsonicBadgeColor,
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
             )
         }
@@ -826,7 +848,7 @@ fun RotaryHardwareKnob(
                 }
                 .pointerInput(valueRange) {
                     var currentVal = latestValueDb
-                    detectVerticalDragGestures(
+                    detectDragGestures(
                         onDragStart = {
                             currentVal = latestValueDb
                         },
@@ -838,7 +860,9 @@ fun RotaryHardwareKnob(
                         }
                     ) { change, dragAmount ->
                         change.consume()
-                        val deltaDb = -dragAmount * 0.08f
+                        // Natural intuitive direction: right (+x) or up (-y) increases dB clockwise;
+                        // left (-x) or down (+y) decreases dB counter-clockwise.
+                        val deltaDb = (dragAmount.x - dragAmount.y) * 0.08f
                         currentVal = (currentVal + deltaDb).coerceIn(valueRange.start, valueRange.endInclusive)
                         latestOnValueChange(currentVal)
                     }
@@ -971,9 +995,99 @@ fun RotaryHardwareKnob(
 }
 
 /**
- * Press-and-hold Momentary A/B Bypass button:
- * disables DynamicsProcessing strictly while pressed so the user can A/B compare
- * original audio vs BassAI EQ instantaneously.
+ * Compact tactile A/B Bypass pill designed for the Studio TopAppBar next to the title.
+ * Supports BOTH:
+ * - Press & hold (>= 280 ms): momentary bypass while finger is held down, restoring EQ on release.
+ * - Quick tap (< 280 ms): toggles A/B Bypass ON/OFF without losing the configured EQ curve.
+ */
+@Composable
+fun TopBarAbBypassButton(
+    isBypassed: Boolean,
+    onBypassChanged: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val haptic = LocalHapticFeedback.current
+    val latestIsBypassed by rememberUpdatedState(isBypassed)
+    val latestOnBypass by rememberUpdatedState(onBypassChanged)
+
+    val bgColor by animateColorAsState(
+        targetValue = if (isBypassed) {
+            MaterialTheme.colorScheme.tertiaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        },
+        label = "topbar_ab_bg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (isBypassed) {
+            MaterialTheme.colorScheme.tertiary
+        } else {
+            MaterialTheme.colorScheme.secondary.copy(alpha = 0.65f)
+        },
+        label = "topbar_ab_border"
+    )
+    val contentColor = if (isBypassed) {
+        MaterialTheme.colorScheme.tertiary
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+
+    Box(
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    val downTimeMs = System.currentTimeMillis()
+                    val wasBypassed = latestIsBypassed
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    if (!wasBypassed) {
+                        latestOnBypass(true)
+                    }
+                    waitForUpOrCancellation()
+                    val heldMs = System.currentTimeMillis() - downTimeMs
+                    if (heldMs >= 280L) {
+                        // Momentary hold release -> restore EQ
+                        latestOnBypass(false)
+                    } else if (wasBypassed) {
+                        // Quick tap while already bypassed -> restore EQ
+                        latestOnBypass(false)
+                    }
+                    // Quick tap while not bypassed -> keep bypass latched ON
+                }
+            }
+            .testTag("topbar_ab_bypass_button"),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(12.dp))
+                .background(bgColor)
+                .border(1.2.dp, borderColor, RoundedCornerShape(12.dp))
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.CompareArrows,
+                contentDescription = "A/B Bypass comparar audio original sin ecualización",
+                tint = contentColor,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = if (isBypassed) "SIN EQ" else "A/B Bypass",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = contentColor,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+/**
+ * Tactile A/B Bypass bar inside the EQ Console:
+ * supports both press-and-hold momentary bypass and quick tap-to-toggle without losing the EQ curve.
  */
 @Composable
 fun MomentaryBypassButton(
@@ -982,6 +1096,7 @@ fun MomentaryBypassButton(
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
+    val latestIsBypassed by rememberUpdatedState(isBypassed)
     val latestOnBypass by rememberUpdatedState(onBypassChanged)
     val bgColor by animateColorAsState(
         targetValue = if (isBypassed) {
@@ -1015,10 +1130,19 @@ fun MomentaryBypassButton(
             .pointerInput(Unit) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
+                    val downTimeMs = System.currentTimeMillis()
+                    val wasBypassed = latestIsBypassed
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    latestOnBypass(true)
+                    if (!wasBypassed) {
+                        latestOnBypass(true)
+                    }
                     waitForUpOrCancellation()
-                    latestOnBypass(false)
+                    val heldMs = System.currentTimeMillis() - downTimeMs
+                    if (heldMs >= 280L) {
+                        latestOnBypass(false)
+                    } else if (wasBypassed) {
+                        latestOnBypass(false)
+                    }
                 }
             }
             .testTag("ab_bypass_button"),
@@ -1038,7 +1162,7 @@ fun MomentaryBypassButton(
                 text = if (isBypassed) {
                     "A/B · AUDIO ORIGINAL (SIN EQ)"
                 } else {
-                    "MANTÉN A/B · COMPARAR CON ORIGINAL"
+                    "TOCA O MANTÉN A/B · COMPARAR SIN EQ"
                 },
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
@@ -1183,6 +1307,7 @@ fun TenBandEqualizerDeck(
                 appliedBandsDb = telemetry.appliedBandsDb,
                 spectrumFlow = spectrumFlow,
                 mbcLowActive = telemetry.mbcLowBandActive,
+                subsonicFilter25HzActive = telemetry.subsonicFilter25HzActive,
                 highPassSubsonicActive = telemetry.highPassSubsonicActive,
                 smartStereoActive = telemetry.smartStereoActive,
                 isEnabled = telemetry.isEnabled,

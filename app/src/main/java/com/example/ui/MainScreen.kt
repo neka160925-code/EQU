@@ -66,6 +66,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.service.MediaMonitorService
 import com.example.ui.components.PermissionsOnboardingDialog
+import com.example.ui.components.TopBarAbBypassButton
 import com.example.ui.components.readRuntimePermissionsStatus
 import com.example.ui.screens.MemoryTabContent
 import com.example.ui.screens.PresetsAndHardwareTab
@@ -116,6 +117,7 @@ fun MainScreen(
                 }
                 Lifecycle.Event.ON_STOP -> {
                     viewModel.setVisualizerUiActive(false)
+                    viewModel.stopCalibrationTone()
                 }
                 else -> Unit
             }
@@ -124,6 +126,7 @@ fun MainScreen(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             viewModel.setVisualizerUiActive(false)
+            viewModel.stopCalibrationTone()
         }
     }
 
@@ -242,6 +245,15 @@ fun MainScreen(
                             }
                         }
                     },
+                    actions = {
+                        if (currentTab == BassAiTab.STUDIO) {
+                            TopBarAbBypassButton(
+                                isBypassed = uiState.dspTelemetry.isMomentaryBypassed,
+                                onBypassChanged = viewModel::setMomentaryBypass,
+                                modifier = Modifier.padding(end = 10.dp)
+                            )
+                        }
+                    },
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = MaterialTheme.colorScheme.background
                     )
@@ -319,10 +331,15 @@ fun MainScreen(
                             BassAiTab.STUDIO -> StudioTabContent(
                                 uiState = uiState,
                                 spectrumFlow = viewModel.spectrumState,
+                                toneCalibrationFlow = viewModel.toneCalibrationState,
                                 onToggleDsp = viewModel::toggleDsp,
                                 onToggleStrictOffline = viewModel::toggleStrictOfflineMode,
                                 onToggleDynamicLoudness = viewModel::toggleDynamicLoudness,
+                                onToggleSubsonicFilter25Hz = viewModel::toggleSubsonicFilter25Hz,
                                 onToggleAutoVoiceClear = viewModel::toggleAutoVoiceClearMode,
+                                onSelectCalibrationFrequency = viewModel::selectCalibrationFrequency,
+                                onPlayCalibrationTone = viewModel::playCalibrationTone,
+                                onStopCalibrationTone = viewModel::stopCalibrationTone,
                                 onRefreshBluetooth = viewModel::refreshBluetooth,
                                 onSelectPreset = viewModel::selectPreset,
                                 onBandChanged = viewModel::updateEqBand,
@@ -394,6 +411,7 @@ fun MainScreen(
                                 onToggleGlobalFallback = viewModel::toggleGlobalFallbackMode,
                                 onToggleMbc = viewModel::toggleMbc,
                                 onToggleLimiter = viewModel::toggleLimiter,
+                                onToggleSubsonicFilter25Hz = viewModel::toggleSubsonicFilter25Hz,
                                 onToggleDynamicLoudness = viewModel::toggleDynamicLoudness,
                                 onToggleSmartStereo = viewModel::toggleSmartStereo,
                                 onToggleAutoVoiceClear = viewModel::toggleAutoVoiceClearMode,

@@ -21,6 +21,7 @@ import com.example.dsp.AutoEqParser
 import com.example.dsp.DspTelemetry
 import com.example.dsp.PresetShareCodec
 import com.example.dsp.SpectrumMeterState
+import com.example.dsp.ToneCalibrationState
 import com.example.service.BassAiEngineHub
 import com.example.service.LiveEngineState
 import com.example.updater.AppUpdateState
@@ -72,6 +73,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var youtubeGainPersistJob: Job? = null
 
     val spectrumState: StateFlow<SpectrumMeterState> = BassAiEngineHub.spectrumState
+    val toneCalibrationState: StateFlow<ToneCalibrationState> = BassAiEngineHub.toneCalibrationState
 
     val uiState: StateFlow<BassAiUiState> = combine(
         combine(
@@ -138,6 +140,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             preferences.setLimiterEnabled(enabled)
         }
+    }
+
+    fun toggleSubsonicFilter25Hz(enabled: Boolean) {
+        BassAiEngineHub.setSubsonicFilter25HzLive(enabled)
+        viewModelScope.launch(Dispatchers.IO) {
+            preferences.setSubsonicFilter25HzEnabled(enabled)
+            _snackbarMessage.value = if (enabled) {
+                "🛡️ Filtro Subsónico (<25 Hz) activado · Bajos más limpios y sin vibración sucia"
+            } else {
+                "Filtro Subsónico (<25 Hz) desactivado"
+            }
+        }
+    }
+
+    fun selectCalibrationFrequency(frequencyHz: Int) {
+        BassAiEngineHub.toneCalibrator.selectFrequency(frequencyHz)
+    }
+
+    fun playCalibrationTone(frequencyHz: Int) {
+        BassAiEngineHub.toneCalibrator.playTone(frequencyHz = frequencyHz)
+    }
+
+    fun stopCalibrationTone() {
+        BassAiEngineHub.toneCalibrator.stop()
     }
 
     fun toggleDynamicLoudness(enabled: Boolean) {
@@ -715,6 +741,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun consumeSnackbar() {
         _snackbarMessage.value = null
+    }
+
+    override fun onCleared() {
+        BassAiEngineHub.toneCalibrator.stop()
+        super.onCleared()
     }
 }
 
