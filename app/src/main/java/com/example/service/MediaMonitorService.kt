@@ -99,7 +99,22 @@ data class LiveEngineState(
     val batteryPercent: Int = 100,
     val isBatteryCharging: Boolean = false,
     val isSmartBatteryEcoActive: Boolean = false,
-    val lastRestoredBtVolumeNote: String? = null
+    val lastRestoredBtVolumeNote: String? = null,
+    val recentHybridAnalyses: List<RecentHybridTrackAnalysis> = emptyList()
+)
+
+data class RecentHybridTrackAnalysis(
+    val songKey: String,
+    val title: String,
+    val artist: String,
+    val appliedLabel: String,
+    val source: DecisionSource,
+    val category: EqCategory?,
+    val bandsDb: List<Float>,
+    val subBassDb: Float,
+    val punchDb: Float,
+    val reasonEs: String,
+    val analyzedAtMs: Long = System.currentTimeMillis()
 )
 
 private data class MusicProfileSnapshot(
@@ -346,6 +361,27 @@ object BassAiEngineHub {
 
             val hasNotifAccess = MediaMonitorService.isNotificationListenerEnabled(appContext)
             val duplicateEffects = SystemAudioEffectDetector.detectPotentialDuplicateEffects()
+            val seededRecentAnalyses = repository.getRecentSongsSnapshot(3).map { song ->
+                val cat = EqCategory.fromNameOrDefault(song.category)
+                val parsedBands = if (song.bandsCsv.isNotBlank()) {
+                    song.bandsCsv.parseBandsCsv()
+                } else {
+                    cat.curveDb
+                }
+                RecentHybridTrackAnalysis(
+                    songKey = song.songKey,
+                    title = song.title,
+                    artist = song.artist,
+                    appliedLabel = cat.displayName,
+                    source = DecisionSource.fromNameOrDefault(song.source),
+                    category = cat,
+                    bandsDb = parsedBands,
+                    subBassDb = if (song.bandsCsv.isNotBlank()) song.subBassDb else parsedBands.getOrElse(0) { 0f },
+                    punchDb = if (song.bandsCsv.isNotBlank()) song.punchDb else parsedBands.getOrElse(2) { 0f },
+                    reasonEs = song.reason,
+                    analyzedAtMs = song.updatedAt
+                )
+            }
             _liveState.value = _liveState.value.copy(
                 activeProfileLabel = initialLabel,
                 currentUserBandsDb = initialBands,
@@ -358,6 +394,11 @@ object BassAiEngineHub {
                 isOnline = decisionEngine.isInternetAvailable(),
                 isNotificationAccessGranted = hasNotifAccess,
                 detectedSystemAudioEffects = duplicateEffects,
+                recentHybridAnalyses = if (_liveState.value.recentHybridAnalyses.isNotEmpty()) {
+                    _liveState.value.recentHybridAnalyses
+                } else {
+                    seededRecentAnalyses
+                },
                 decisionReason = if (restoredManualBands != null) {
                     "Ajuste manual restaurado (Sub-Bass y Punch protegidos)."
                 } else if (hasNotifAccess) {
@@ -987,10 +1028,24 @@ object BassAiEngineHub {
                 // If AI/Room classified as VOCAL_CLEAR while autoVoiceClearModeEnabled is ON, also mark voice clear active
                 val aiDetectedVoice = settings.autoVoiceClearModeEnabled && decision.category == EqCategory.VOCAL_CLEAR
                 val appliedBands = if (aiDetectedVoice) VOICE_CLEAR_CURVE_DB else decision.bandsDb
+                val appliedLabel = if (aiDetectedVoice) "🎙️ Claridad Vocal (Auto)" else decision.appliedLabel
+                val recentEntry = RecentHybridTrackAnalysis(
+                    songKey = normalizeSongKey(cleanArtist, cleanTitle),
+                    title = cleanTitle,
+                    artist = cleanArtist,
+                    appliedLabel = appliedLabel,
+                    source = decision.source,
+                    category = decision.category,
+                    bandsDb = appliedBands,
+                    subBassDb = appliedBands.getOrElse(0) { decision.subBassDb },
+                    punchDb = appliedBands.getOrElse(2) { decision.punchDb },
+                    reasonEs = decision.reasonEs
+                )
+                val updatedRecent = mergeRecentHybridAnalyses(_liveState.value.recentHybridAnalyses, recentEntry)
 
                 _liveState.value = _liveState.value.copy(
                     decisionSource = decision.source,
-                    activeProfileLabel = if (aiDetectedVoice) "🎙️ Claridad Vocal (Auto)" else decision.appliedLabel,
+                    activeProfileLabel = appliedLabel,
                     activeCategory = decision.category,
                     decisionReason = if (returningFromVoice && !aiDetectedVoice) {
                         "Música detectada · Restaurado tu perfil Bluetooth asignado (${decision.appliedLabel})."
@@ -1005,7 +1060,8 @@ object BassAiEngineHub {
                     isAnalyzingAi = false,
                     analyzingTrackTitle = "",
                     aiErrorMessage = decision.aiErrorMessage,
-                    isOnline = decisionEngine.isInternetAvailable()
+                    isOnline = decisionEngine.isInternetAvailable(),
+                    recentHybridAnalyses = updatedRecent
                 )
 
                 recomputeHardwareAndDsp(
@@ -1037,18 +1093,32 @@ object BassAiEngineHub {
                 decisionReason = current.decisionReason
             )
         }
+        val voiceReason = "Podcast o video hablado detectado (${ctx.title}) · Volverá a tu perfil Bluetooth al sonar música."
+        val voiceEntry = RecentHybridTrackAnalysis(
+            songKey = normalizeSongKey(ctx.artist, ctx.title),
+            title = ctx.title,
+            artist = ctx.artist,
+            appliedLabel = "🎙️ Claridad Vocal (Podcast)",
+            source = DecisionSource.KEYWORD_OFFLINE,
+            category = EqCategory.VOCAL_CLEAR,
+            bandsDb = VOICE_CLEAR_CURVE_DB,
+            subBassDb = VOICE_CLEAR_CURVE_DB.getOrElse(0) { -4.5f },
+            punchDb = VOICE_CLEAR_CURVE_DB.getOrElse(2) { -1.5f },
+            reasonEs = voiceReason
+        )
         _liveState.value = current.copy(
             decisionSource = DecisionSource.KEYWORD_OFFLINE,
             activeProfileLabel = "🎙️ Claridad Vocal (Podcast)",
             activeCategory = EqCategory.VOCAL_CLEAR,
-            decisionReason = "Podcast o video hablado detectado (${ctx.title}) · Volverá a tu perfil Bluetooth al sonar música.",
+            decisionReason = voiceReason,
             currentUserBandsDb = VOICE_CLEAR_CURVE_DB,
             currentPreAmpOffsetDb = -2.5f,
             isAutoVoiceClearActive = true,
             isMessagingVoiceNoteActive = false,
             activeVoiceNoteAppName = "",
             isAnalyzingAi = false,
-            aiErrorMessage = null
+            aiErrorMessage = null,
+            recentHybridAnalyses = mergeRecentHybridAnalyses(current.recentHybridAnalyses, voiceEntry)
         )
         recomputeHardwareAndDsp(smooth = true)
     }
@@ -1697,6 +1767,13 @@ object BassAiEngineHub {
         BassAiQuickTileService.requestTileUpdate(appContext)
         BassAiAppWidgetProvider.requestWidgetUpdate(appContext)
     }
+
+    fun mergeRecentHybridAnalyses(
+        existing: List<RecentHybridTrackAnalysis>,
+        latest: RecentHybridTrackAnalysis,
+        maxItems: Int = 3
+    ): List<RecentHybridTrackAnalysis> =
+        (listOf(latest) + existing.filterNot { it.songKey == latest.songKey }).take(maxItems)
 
     fun friendlyAppLabel(packageName: String): String = when (packageName) {
         "com.spotify.music" -> "Spotify"

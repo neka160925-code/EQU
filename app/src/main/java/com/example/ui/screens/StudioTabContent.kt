@@ -99,7 +99,9 @@ import com.example.dsp.AudioTransportType
 import com.example.dsp.BassToneCalibrator
 import com.example.dsp.SpectrumMeterState
 import com.example.dsp.ToneCalibrationState
+import com.example.service.RecentHybridTrackAnalysis
 import com.example.ui.BassAiUiState
+import com.example.ui.components.MiniEqCurveSparkline
 import com.example.ui.components.TenBandEqualizerDeck
 import com.example.ui.components.bassReactiveAccentColor
 import com.example.ui.components.computeBassIntensity
@@ -168,6 +170,15 @@ fun StudioTabContent(
             item(key = "studio_notif_banner", contentType = "permission_banner") {
                 NotificationAccessBannerCard(onOpenSettings = onOpenNotificationSettings)
             }
+        }
+
+        // 1c. Compact Card of the Last 3 Auto-Híbrido Analyzed Songs + Applied AI Curve
+        item(key = "studio_recent_hybrid_tracks", contentType = "recent_hybrid_tracks") {
+            RecentHybridTracksCard(
+                recentTracks = uiState.liveState.recentHybridAnalyses,
+                isManualPinned = uiState.settings.manualPresetId != null || uiState.settings.hasManualEqOverride,
+                strictOffline = uiState.settings.strictOfflineMode
+            )
         }
 
         // 2. Strict Offline, Subsonic 25 Hz Filter, Fletcher-Munson Loudness & Auto Voice Clear Quick Switches
@@ -1059,6 +1070,160 @@ private fun AudioOutputOptionRow(
                 selected = selected,
                 onClick = onClick
             )
+        }
+    }
+}
+
+@Composable
+private fun RecentHybridTracksCard(
+    recentTracks: List<RecentHybridTrackAnalysis>,
+    isManualPinned: Boolean,
+    strictOffline: Boolean
+) {
+    val visibleTracks = recentTracks.take(3)
+    val accent = MaterialTheme.colorScheme.secondary
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                accent.copy(alpha = if (visibleTracks.isNotEmpty()) 0.45f else 0.28f),
+                MaterialTheme.shapes.medium
+            )
+            .testTag("recent_hybrid_tracks_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "🤖 Últimas Canciones · Auto-Híbrido",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    color = if (isManualPinned) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f)
+                    },
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = when {
+                            isManualPinned -> "Modo Manual"
+                            strictOffline -> "Solo Offline"
+                            else -> "Auto Activo"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isManualPinned) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            accent
+                        },
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            if (visibleTracks.isEmpty()) {
+                Text(
+                    text = "Reproduce música en Spotify o YouTube para ver aquí las últimas 3 pistas detectadas y la curva aplicada por la IA.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                visibleTracks.forEachIndexed { index, track ->
+                    val rowAccent = when (track.source) {
+                        DecisionSource.AI_ONLINE -> MaterialTheme.colorScheme.primary
+                        DecisionSource.ROOM_SONG_CACHE,
+                        DecisionSource.ROOM_ARTIST_CACHE,
+                        DecisionSource.KEYWORD_OFFLINE -> MaterialTheme.colorScheme.secondary
+                        DecisionSource.MANUAL_PRESET -> MaterialTheme.colorScheme.tertiary
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.92f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                                RoundedCornerShape(10.dp)
+                            )
+                            .testTag("recent_hybrid_track_$index")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = if (track.artist.isNotBlank()) {
+                                        "${track.title} · ${track.artist}"
+                                    } else {
+                                        track.title
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = String.format(
+                                        Locale.US,
+                                        "%s · %s · Sub %+.1f / Punch %+.1f dB",
+                                        track.appliedLabel,
+                                        track.source.labelEs,
+                                        track.subBassDb,
+                                        track.punchDb
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = rowAccent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            MiniEqCurveSparkline(
+                                bandsDb = track.bandsDb,
+                                accentColor = rowAccent,
+                                modifier = Modifier
+                                    .width(72.dp)
+                                    .height(28.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

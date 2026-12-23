@@ -1,7 +1,11 @@
 package com.example
 
+import com.example.data.model.DecisionSource
+import com.example.data.model.EqCategory
 import com.example.dsp.AudioDspManager
 import com.example.dsp.VolumeLoudnessMonitor
+import com.example.service.BassAiEngineHub
+import com.example.service.RecentHybridTrackAnalysis
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -54,5 +58,32 @@ class ExampleUnitTest {
     assertEquals(3.5f, AudioDspManager.applyLoudnessToBand(6.0f, -2.5f), 0.001f)
     assertEquals(-6.0f, AudioDspManager.applyLoudnessToBand(-6.0f, -2.5f), 0.001f)
     assertEquals(4.5f, AudioDspManager.applyLoudnessToBand(2.0f, 2.5f), 0.001f)
+  }
+
+  @Test
+  fun mergeRecentHybridAnalyses_deduplicatesAndKeepsLatestThree() {
+    fun item(key: String, title: String) = RecentHybridTrackAnalysis(
+      songKey = key,
+      title = title,
+      artist = "Artista",
+      appliedLabel = "Subgraves Profundos",
+      source = DecisionSource.AI_ONLINE,
+      category = EqCategory.SUBBASS_HEAVY,
+      bandsDb = List(10) { 0f },
+      subBassDb = 5.0f,
+      punchDb = 2.5f,
+      reasonEs = "Prueba"
+    )
+
+    var list = emptyList<RecentHybridTrackAnalysis>()
+    list = BassAiEngineHub.mergeRecentHybridAnalyses(list, item("k1", "Song 1"))
+    list = BassAiEngineHub.mergeRecentHybridAnalyses(list, item("k2", "Song 2"))
+    list = BassAiEngineHub.mergeRecentHybridAnalyses(list, item("k3", "Song 3"))
+    list = BassAiEngineHub.mergeRecentHybridAnalyses(list, item("k4", "Song 4"))
+    assertEquals(listOf("k4", "k3", "k2"), list.map { it.songKey })
+
+    // Re-detecting k2 moves it back to the top without duplicating
+    list = BassAiEngineHub.mergeRecentHybridAnalyses(list, item("k2", "Song 2"))
+    assertEquals(listOf("k2", "k4", "k3"), list.map { it.songKey })
   }
 }

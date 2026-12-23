@@ -172,6 +172,9 @@ class BassAiRepository(private val database: AppDatabase) {
 
     suspend fun getAllPresetsSnapshot(): List<EqPresetEntity> = withContext(Dispatchers.IO) { presetDao.getAllSnapshot() }
 
+    suspend fun getRecentSongsSnapshot(limit: Int = 3): List<SongClassificationEntity> =
+        withContext(Dispatchers.IO) { songDao.getAllSnapshot().take(limit) }
+
     suspend fun getHardwareProfileById(id: String): HardwareProfileEntity? = withContext(Dispatchers.IO) { hardwareDao.getById(id) }
 
     suspend fun getAllHardwareProfiles(): List<HardwareProfileEntity> = withContext(Dispatchers.IO) { hardwareDao.getAllSnapshot() }

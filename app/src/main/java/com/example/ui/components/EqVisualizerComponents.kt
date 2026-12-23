@@ -84,6 +84,7 @@ import com.example.data.model.EQ_FREQUENCY_LABELS
 import com.example.dsp.DspTelemetry
 import com.example.dsp.LimiterLedZone
 import com.example.dsp.SpectrumMeterState
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 import kotlin.math.PI
@@ -1337,14 +1338,22 @@ fun TenBandEqualizerDeck(
                 onRequestAudioPermission = onRequestAudioPermission
             )
 
-            // Scroll-Safe Controls Lock Bar (🔒 Bloqueado para Scroll / 🔓 Editar EQ)
-            Row(
+            val quickResetHaptic = LocalHapticFeedback.current
+            var showFlatConfirmed by remember { mutableStateOf(false) }
+            LaunchedEffect(showFlatConfirmed) {
+                if (showFlatConfirmed) {
+                    delay(2_000L)
+                    showFlatConfirmed = false
+                }
+            }
+
+            // Scroll-Safe Controls Header: Title + Quick "🔄 Plano" + Lock Chip ("🔒 Bloqueado / 🔓 Editar EQ")
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Column(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
@@ -1371,50 +1380,104 @@ fun TenBandEqualizerDeck(
                     )
                 }
 
-                val lockChipBg = if (isControlsLocked) {
-                    MaterialTheme.colorScheme.tertiaryContainer
-                } else {
-                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
-                }
-                val lockChipContent = if (isControlsLocked) {
-                    MaterialTheme.colorScheme.tertiary
-                } else {
-                    MaterialTheme.colorScheme.primary
-                }
-                Surface(
-                    color = lockChipBg,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .wrapContentWidth()
-                        .heightIn(min = 48.dp)
-                        .border(1.dp, lockChipContent.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { isControlsLocked = !isControlsLocked }
-                        .testTag("eq_controls_lock_button")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    val flatBg = if (showFlatConfirmed) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    }
+                    val flatContent = if (showFlatConfirmed) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    }
+                    val flatBorder = if (showFlatConfirmed) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+                    } else {
+                        MaterialTheme.colorScheme.outline.copy(alpha = 0.65f)
+                    }
+
+                    Surface(
+                        color = flatBg,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .border(1.dp, flatBorder, RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                quickResetHaptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onResetFlat()
+                                showFlatConfirmed = true
+                            }
+                            .testTag("quick_reset_flat_button")
                     ) {
-                        Icon(
-                            imageVector = if (isControlsLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
-                            contentDescription = if (isControlsLocked) {
-                                "Controles bloqueados para scroll, toca para editar EQ"
-                            } else {
-                                "Edición de EQ activa, toca para bloquear controles"
-                            },
-                            tint = lockChipContent,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = if (isControlsLocked) "🔒 Bloqueado" else "🔓 Editar EQ",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = lockChipContent,
-                            maxLines = 1,
-                            softWrap = false
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = if (showFlatConfirmed) "✓ Plano 0.0 dB" else "🔄 Plano",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = flatContent,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+
+                    val lockChipBg = if (isControlsLocked) {
+                        MaterialTheme.colorScheme.tertiaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                    }
+                    val lockChipContent = if (isControlsLocked) {
+                        MaterialTheme.colorScheme.tertiary
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    }
+                    Surface(
+                        color = lockChipBg,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .border(1.dp, lockChipContent.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { isControlsLocked = !isControlsLocked }
+                            .testTag("eq_controls_lock_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isControlsLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                                contentDescription = if (isControlsLocked) {
+                                    "Controles bloqueados para scroll, toca para editar EQ"
+                                } else {
+                                    "Edición de EQ activa, toca para bloquear controles"
+                                },
+                                tint = lockChipContent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isControlsLocked) "🔒 Bloqueado" else "🔓 Editar EQ",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = lockChipContent,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
             }
@@ -1860,6 +1923,81 @@ private fun DspMetricChip(
             fontWeight = FontWeight.Bold,
             color = accent,
             maxLines = 1
+        )
+    }
+}
+
+/**
+ * Compact 10-band mini EQ sparkline for visually inspecting AI-adapted curves on recent tracks.
+ */
+@Composable
+fun MiniEqCurveSparkline(
+    bandsDb: List<Float>,
+    accentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val bgColor = MaterialTheme.colorScheme.surfaceContainerLowest
+    val gridColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+
+    Canvas(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(bgColor)
+            .border(1.dp, accentColor.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+    ) {
+        val padX = 5.dp.toPx()
+        val padY = 4.dp.toPx()
+        val w = (size.width - padX * 2f).coerceAtLeast(1f)
+        val h = (size.height - padY * 2f).coerceAtLeast(1f)
+        val midY = padY + h / 2f
+
+        // 0 dB center reference
+        drawLine(
+            color = gridColor,
+            start = Offset(padX, midY),
+            end = Offset(padX + w, midY),
+            strokeWidth = 1f
+        )
+
+        val safeBands = if (bandsDb.size == 10) {
+            bandsDb
+        } else {
+            List(10) { idx -> bandsDb.getOrElse(idx) { 0f } }
+        }
+        val pts = safeBands.mapIndexed { idx, db ->
+            val x = padX + (idx / 9f) * w
+            val norm = ((12f - db.coerceIn(-12f, 12f)) / 24f).coerceIn(0f, 1f)
+            Offset(x, padY + norm * h)
+        }
+
+        val curve = Path().apply {
+            moveTo(pts.first().x, pts.first().y)
+            for (i in 0 until pts.size - 1) {
+                val p0 = pts[i]
+                val p1 = pts[i + 1]
+                val ctrlX = (p0.x + p1.x) / 2f
+                cubicTo(ctrlX, p0.y, ctrlX, p1.y, p1.x, p1.y)
+            }
+        }
+        val fill = Path().apply {
+            addPath(curve)
+            lineTo(pts.last().x, midY)
+            lineTo(pts.first().x, midY)
+            close()
+        }
+
+        drawPath(
+            path = fill,
+            brush = Brush.verticalGradient(
+                colors = listOf(accentColor.copy(alpha = 0.34f), accentColor.copy(alpha = 0.04f)),
+                startY = padY,
+                endY = padY + h
+            )
+        )
+        drawPath(
+            path = curve,
+            color = accentColor,
+            style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round)
         )
     }
 }

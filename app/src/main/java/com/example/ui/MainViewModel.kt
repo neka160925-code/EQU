@@ -441,7 +441,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetEqFlat() {
         BassAiEngineHub.resetFlatBands()
-        _snackbarMessage.value = "Ecualizador restablecido a plano (0 dB)"
+        _snackbarMessage.value = "🔄 Plano (0.0 dB) aplicado · Bandas, Sub-Bass y Punch en 0.0 dB"
     }
 
     fun saveCurrentAsPreset(name: String, description: String) {
