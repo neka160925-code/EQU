@@ -163,11 +163,11 @@ class GeminiTrackClassifier(
         )
     }
 
-    private val freeFallbackFirebaseModel by lazy {
-        val fallbackName = stripModelsPrefix(DEFAULT_GEMINI_MODEL_RESOURCE)
+    private val secondaryFallbackFirebaseModel by lazy {
+        val fallbackName = stripModelsPrefix(FALLBACK_GEMINI_MODEL_RESOURCE)
         Firebase.ai.generativeModel(
             modelName = fallbackName,
-            generationConfig = buildConfig(ThinkingLevel.MINIMAL),
+            generationConfig = buildConfig(resolveThinkingLevelForModel(fallbackName)),
             systemInstruction = systemPrompt
         )
     }
@@ -264,11 +264,43 @@ class GeminiTrackClassifier(
 
     private suspend fun classifyViaGeminiRest(prompt: String): Pair<String, String> {
         val apiKey = BuildConfig.GEMINI_API_KEY.trim()
-        val modelResource = activeModelResource()
-        val output = withTimeout(PRIMARY_TIMEOUT_MS) {
-            executeRestRequest(modelResource = modelResource, apiKey = apiKey, prompt = prompt)
+        val primaryResource = activeModelResource()
+        val fallbackResource = FALLBACK_GEMINI_MODEL_RESOURCE
+        val hasDistinctFallback = !primaryResource.equals(fallbackResource, ignoreCase = true)
+
+        return try {
+            val output = withTimeout(PRIMARY_TIMEOUT_MS) {
+                executeRestRequest(modelResource = primaryResource, apiKey = apiKey, prompt = prompt)
+            }
+            output to stripModelsPrefix(primaryResource)
+        } catch (ce: CancellationException) {
+            if (ce !is TimeoutCancellationException) throw ce
+            currentCoroutineContext().ensureActive()
+            if (!hasDistinctFallback) throw ce
+            Log.w(TAG, "Gemini REST ($primaryResource) timed out; falling back to $fallbackResource", ce)
+            val fallbackOut = withTimeout(FALLBACK_TIMEOUT_MS) {
+                executeRestRequest(modelResource = fallbackResource, apiKey = apiKey, prompt = prompt)
+            }
+            fallbackOut to stripModelsPrefix(fallbackResource)
+        } catch (e: GeminiFreeTierQuotaOrNotFoundException) {
+            // Respect 429 quota limit immediately; on 404 model unavailability try gemini-3.8-flash once
+            if (e.statusCode == 404 && hasDistinctFallback) {
+                Log.w(TAG, "Gemini REST ($primaryResource) returned 404; falling back to $fallbackResource", e)
+                val fallbackOut = withTimeout(FALLBACK_TIMEOUT_MS) {
+                    executeRestRequest(modelResource = fallbackResource, apiKey = apiKey, prompt = prompt)
+                }
+                fallbackOut to stripModelsPrefix(fallbackResource)
+            } else {
+                throw e
+            }
+        } catch (e: Exception) {
+            if (!hasDistinctFallback) throw e
+            Log.w(TAG, "Gemini REST ($primaryResource) failed (${e.message}); trying $fallbackResource", e)
+            val fallbackOut = withTimeout(FALLBACK_TIMEOUT_MS) {
+                executeRestRequest(modelResource = fallbackResource, apiKey = apiKey, prompt = prompt)
+            }
+            fallbackOut to stripModelsPrefix(fallbackResource)
         }
-        return output to stripModelsPrefix(modelResource)
     }
 
     private fun executeRestRequest(modelResource: String, apiKey: String, prompt: String): String {
@@ -383,10 +415,42 @@ class GeminiTrackClassifier(
         }
     }
 
+    private suspend fun runSecondaryFirebaseFallback(
+        primaryName: String,
+        fallbackName: String,
+        prompt: String
+    ): Pair<String, String> {
+        return try {
+            val fallbackOut = withTimeout(FALLBACK_TIMEOUT_MS) {
+                streamJson(secondaryFallbackFirebaseModel, prompt)
+            }
+            fallbackOut to fallbackName
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (fallbackErr: Exception) {
+            if (isQuotaExceededError(fallbackErr)) {
+                quotaCooldownUntilMs = System.currentTimeMillis() + QUOTA_COOLDOWN_MS
+                throw GeminiFreeTierQuotaOrNotFoundException(
+                    statusCode = 429,
+                    message = "Límite de cuota gratuita en Firebase AI ($primaryName / $fallbackName).",
+                    cause = fallbackErr
+                )
+            }
+            if (isNotFoundError(fallbackErr)) {
+                throw GeminiFreeTierQuotaOrNotFoundException(
+                    statusCode = 404,
+                    message = "Modelos no disponibles (404) en Firebase AI ($primaryName / $fallbackName).",
+                    cause = fallbackErr
+                )
+            }
+            throw fallbackErr
+        }
+    }
+
     private suspend fun classifyViaFirebaseAi(prompt: String): Pair<String, String> {
         val primaryName = activeSdkModelName()
-        val defaultFreeName = stripModelsPrefix(DEFAULT_GEMINI_MODEL_RESOURCE)
-        val hasDistinctFreeFallback = !primaryName.equals(defaultFreeName, ignoreCase = true)
+        val fallbackName = stripModelsPrefix(FALLBACK_GEMINI_MODEL_RESOURCE)
+        val hasDistinctFallback = !primaryName.equals(fallbackName, ignoreCase = true)
 
         return try {
             val output = withTimeout(PRIMARY_TIMEOUT_MS) {
@@ -395,16 +459,13 @@ class GeminiTrackClassifier(
             output to primaryName
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            if (!hasDistinctFreeFallback) throw e
-            Log.w(TAG, "Firebase AI ($primaryName) timed out; falling back to $defaultFreeName", e)
-            val fallbackOut = withTimeout(FALLBACK_TIMEOUT_MS) {
-                streamJson(freeFallbackFirebaseModel, prompt)
-            }
-            fallbackOut to defaultFreeName
+            if (!hasDistinctFallback) throw e
+            Log.w(TAG, "Firebase AI ($primaryName) timed out; falling back to $fallbackName", e)
+            runSecondaryFirebaseFallback(primaryName, fallbackName, prompt)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Nivel gratuito: ante 429 (cuota) o 404 (modelo no disponible), no reintentar agresivamente
+            // Nivel gratuito: ante 429 (cuota), pasar directo a perfil offline sin reintentar agresivamente
             if (isQuotaExceededError(e)) {
                 quotaCooldownUntilMs = System.currentTimeMillis() + QUOTA_COOLDOWN_MS
                 throw GeminiFreeTierQuotaOrNotFoundException(
@@ -414,21 +475,22 @@ class GeminiTrackClassifier(
                 )
             }
             if (isNotFoundError(e)) {
+                if (hasDistinctFallback) {
+                    Log.w(TAG, "Firebase AI ($primaryName) returned 404; falling back to $fallbackName", e)
+                    return runSecondaryFirebaseFallback(primaryName, fallbackName, prompt)
+                }
                 throw GeminiFreeTierQuotaOrNotFoundException(
                     statusCode = 404,
                     message = "Modelo no disponible (404) en Firebase AI ($primaryName).",
                     cause = e
                 )
             }
-            if (!hasDistinctFreeFallback || !isTransientOverloadOnly(e)) {
+            if (!hasDistinctFallback || !isTransientOverloadOnly(e)) {
                 Log.e(TAG, "Firebase AI error ($primaryName)", e)
                 throw e
             }
-            Log.w(TAG, "Transient Firebase AI overload on $primaryName; falling back to $defaultFreeName", e)
-            val fallbackOut = withTimeout(FALLBACK_TIMEOUT_MS) {
-                streamJson(freeFallbackFirebaseModel, prompt)
-            }
-            fallbackOut to defaultFreeName
+            Log.w(TAG, "Transient Firebase AI overload on $primaryName; falling back to $fallbackName", e)
+            runSecondaryFirebaseFallback(primaryName, fallbackName, prompt)
         }
     }
 
@@ -499,6 +561,7 @@ class GeminiTrackClassifier(
     companion object {
         const val GEMINI_API_V1BETA_BASE_URL: String = "https://generativelanguage.googleapis.com/v1beta"
         const val DEFAULT_GEMINI_MODEL_RESOURCE: String = "models/gemini-3.5-flash-lite"
+        const val FALLBACK_GEMINI_MODEL_RESOURCE: String = "models/gemini-3.8-flash"
 
         fun normalizeModelResource(raw: String?): String {
             val cleaned = raw?.trim().orEmpty().trimStart('/')

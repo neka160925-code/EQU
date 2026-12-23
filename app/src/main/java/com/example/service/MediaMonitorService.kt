@@ -240,8 +240,13 @@ object BassAiEngineHub {
     private val openMessagingSessions = LinkedHashMap<Int, String>() // sessionId -> messaging packageName
     private val activeMessagingVoiceApps = LinkedHashSet<String>()
     private var previousConnectedDevice: ConnectedAudioDevice? = null
+    @Volatile
     private var lastAutoProcessedTrackKey: String? = null
+    @Volatile
+    private var pendingDebouncedTrackKey: String? = null
+    private var trackMetadataDebounceJob: Job? = null
     private var trackAnalysisJob: Job? = null
+    const val TRACK_METADATA_DEBOUNCE_MS: Long = 1_500L
     private val processSessionReceiver = AudioSessionReceiver()
     private var processReceiverRegistered = false
     private var playbackCallbackRegistered = false
@@ -865,6 +870,8 @@ object BassAiEngineHub {
         val currentPkg = _liveState.value.detectedAppPackage
         if (currentPkg == null || currentPkg == packageName) {
             lastAutoProcessedTrackKey = null
+            pendingDebouncedTrackKey = null
+            trackMetadataDebounceJob?.cancel()
         }
     }
 
@@ -884,27 +891,72 @@ object BassAiEngineHub {
         val cleanArtist = artist.trim()
         if (cleanTitle.isEmpty()) return
 
-        if (albumArt != null) {
-            _liveState.value = _liveState.value.copy(albumArtBitmap = albumArt)
-        }
-
+        val resolvedPackage = packageName ?: _liveState.value.detectedAppPackage
+        val resolvedApp = sourceAppName ?: resolvedPackage?.let { friendlyAppLabel(it) }
         val key = normalizeSongKey(cleanArtist, cleanTitle)
-        if (key == lastAutoProcessedTrackKey && _liveState.value.currentTrackTitle.equals(cleanTitle, ignoreCase = true)) {
-            return
-        }
-        lastAutoProcessedTrackKey = key
 
-        val resolvedApp = sourceAppName ?: packageName?.let { friendlyAppLabel(it) }
-        analyzeAndApplyTrack(
+        lastTrackContext = TrackMetadataContext(
             title = cleanTitle,
             artist = cleanArtist,
-            sourceAppName = resolvedApp,
-            detectedPackage = packageName,
-            albumArt = albumArt,
-            album = album,
-            genre = genre,
+            album = album.trim(),
+            genre = genre.trim(),
+            packageName = resolvedPackage,
             durationMs = durationMs
         )
+
+        // Update displayed metadata and artwork immediately on track switches
+        val currentState = _liveState.value
+        val metadataChangedUi = !currentState.currentTrackTitle.equals(cleanTitle, ignoreCase = true) ||
+            !currentState.currentTrackArtist.equals(cleanArtist, ignoreCase = true) ||
+            (resolvedApp != null && resolvedApp != currentState.detectedAppLabel) ||
+            albumArt != null
+        if (metadataChangedUi) {
+            _liveState.value = currentState.copy(
+                currentTrackTitle = cleanTitle,
+                currentTrackArtist = cleanArtist,
+                albumArtBitmap = albumArt ?: currentState.albumArtBitmap,
+                detectedAppPackage = resolvedPackage,
+                detectedAppLabel = resolvedApp ?: currentState.detectedAppLabel
+            )
+        }
+
+        // In Manual mode ("Ajuste Personalizado" or fixed preset), never hijack the user's EQ curve
+        val isManualLocked = latestSettings.manualPresetId != null ||
+            latestSettings.hasManualEqOverride ||
+            manualEqOverrideLock
+        if (isManualLocked) {
+            return
+        }
+
+        if (key == lastAutoProcessedTrackKey || key == pendingDebouncedTrackKey) {
+            return
+        }
+
+        pendingDebouncedTrackKey = key
+        trackMetadataDebounceJob?.cancel()
+        trackAnalysisJob?.cancel()
+        trackMetadataDebounceJob = scope.launch {
+            delay(TRACK_METADATA_DEBOUNCE_MS)
+            if (latestSettings.manualPresetId != null ||
+                latestSettings.hasManualEqOverride ||
+                manualEqOverrideLock
+            ) {
+                pendingDebouncedTrackKey = null
+                return@launch
+            }
+            pendingDebouncedTrackKey = null
+            lastAutoProcessedTrackKey = key
+            analyzeAndApplyTrack(
+                title = cleanTitle,
+                artist = cleanArtist,
+                sourceAppName = resolvedApp,
+                detectedPackage = resolvedPackage,
+                albumArt = albumArt,
+                album = album,
+                genre = genre,
+                durationMs = durationMs
+            )
+        }
     }
 
     fun analyzeAndApplyTrack(
@@ -921,12 +973,13 @@ object BassAiEngineHub {
         val cleanArtist = artist.trim()
         if (cleanTitle.isEmpty()) return
 
+        val resolvedPackage = detectedPackage ?: _liveState.value.detectedAppPackage
         val trackCtx = TrackMetadataContext(
             title = cleanTitle,
             artist = cleanArtist,
             album = album.trim(),
             genre = genre.trim(),
-            packageName = detectedPackage ?: _liveState.value.detectedAppPackage,
+            packageName = resolvedPackage,
             durationMs = durationMs
         )
         lastTrackContext = trackCtx
@@ -936,6 +989,9 @@ object BassAiEngineHub {
             return
         }
 
+        trackMetadataDebounceJob?.cancel()
+        pendingDebouncedTrackKey = null
+        lastAutoProcessedTrackKey = normalizeSongKey(cleanArtist, cleanTitle)
         trackAnalysisJob?.cancel()
         trackAnalysisJob = scope.launch {
             try {
@@ -1310,6 +1366,20 @@ object BassAiEngineHub {
     fun applyManualPreset(presetId: Long?) {
         manualEqOverrideLock = false
         manualEqPersistJob?.cancel()
+        trackMetadataDebounceJob?.cancel()
+        pendingDebouncedTrackKey = null
+        if (presetId == null) {
+            lastAutoProcessedTrackKey = null
+            latestSettings = latestSettings.copy(
+                manualPresetId = null,
+                hasManualEqOverride = false
+            )
+        } else {
+            latestSettings = latestSettings.copy(
+                manualPresetId = presetId,
+                hasManualEqOverride = false
+            )
+        }
         scope.launch {
             preferencesRepository.clearManualEqOverride()
             preferencesRepository.setManualPresetId(presetId)
@@ -1331,15 +1401,39 @@ object BassAiEngineHub {
                     recomputeHardwareAndDsp(smooth = true)
                 }
             } else {
-                lastAutoProcessedTrackKey = null
+                savedMusicSnapshot = null
+                val ctx = lastTrackContext
                 val state = _liveState.value
-                if (state.currentTrackTitle.isNotBlank()) {
-                    analyzeAndApplyTrack(state.currentTrackTitle, state.currentTrackArtist)
-                } else {
-                    _liveState.value = state.copy(
-                        isAutoVoiceClearActive = false,
-                        decisionReason = "Modo Híbrido Automático reactivado (Offline-First + IA)."
-                    )
+                when {
+                    ctx != null && ctx.title.isNotBlank() -> {
+                        analyzeAndApplyTrack(
+                            title = ctx.title,
+                            artist = ctx.artist,
+                            sourceAppName = ctx.packageName?.let { friendlyAppLabel(it) },
+                            detectedPackage = ctx.packageName,
+                            album = ctx.album,
+                            genre = ctx.genre,
+                            durationMs = ctx.durationMs
+                        )
+                    }
+                    state.currentTrackTitle.isNotBlank() -> {
+                        analyzeAndApplyTrack(
+                            title = state.currentTrackTitle,
+                            artist = state.currentTrackArtist,
+                            detectedPackage = state.detectedAppPackage
+                        )
+                    }
+                    else -> {
+                        _liveState.value = state.copy(
+                            decisionSource = DecisionSource.KEYWORD_OFFLINE,
+                            activeProfileLabel = "Auto Híbrido",
+                            activeCategory = null,
+                            isAutoVoiceClearActive = false,
+                            aiErrorMessage = null,
+                            decisionReason = "Modo Auto-Híbrido activo · Esperando cambio de canción en Spotify o YouTube."
+                        )
+                        MediaMonitorService.refreshActiveSessionsIfConnected()
+                    }
                 }
             }
         }
@@ -1348,6 +1442,13 @@ object BassAiEngineHub {
     fun clearManualOverrideForAiAnalysis() {
         manualEqOverrideLock = false
         manualEqPersistJob?.cancel()
+        trackMetadataDebounceJob?.cancel()
+        pendingDebouncedTrackKey = null
+        lastAutoProcessedTrackKey = null
+        latestSettings = latestSettings.copy(
+            manualPresetId = null,
+            hasManualEqOverride = false
+        )
     }
 
     fun updateLiveBand(bandIndex: Int, gainDb: Float) {
@@ -1356,10 +1457,15 @@ object BassAiEngineHub {
         if (updated.size != 10) return
         updated[bandIndex] = gainDb.coerceIn(-12f, 12f)
         manualEqOverrideLock = true
+        trackMetadataDebounceJob?.cancel()
+        trackAnalysisJob?.cancel()
         _liveState.value = _liveState.value.copy(
             currentUserBandsDb = updated,
             decisionSource = DecisionSource.MANUAL_PRESET,
-            activeProfileLabel = "Ajuste Personalizado"
+            activeProfileLabel = "Ajuste Personalizado",
+            decisionReason = "Ajuste Personalizado activo · Bandas y perillas protegidas mientras editas.",
+            isAnalyzingAi = false,
+            analyzingTrackTitle = ""
         )
         applyLiveBandsFastPath(intArrayOf(bandIndex))
         persistManualEqToDataStore(updated, immediate = false)
@@ -1376,10 +1482,15 @@ object BassAiEngineHub {
         updated[0] = clamped
         updated[1] = (clamped * 0.90f).coerceIn(-12f, 12f)
         manualEqOverrideLock = true
+        trackMetadataDebounceJob?.cancel()
+        trackAnalysisJob?.cancel()
         _liveState.value = _liveState.value.copy(
             currentUserBandsDb = updated,
             decisionSource = DecisionSource.MANUAL_PRESET,
-            activeProfileLabel = "Estudio Sub-Bass"
+            activeProfileLabel = "Ajuste Personalizado",
+            decisionReason = "Ajuste Personalizado activo · Sub-Bass protegido.",
+            isAnalyzingAi = false,
+            analyzingTrackTitle = ""
         )
         applyLiveBandsFastPath(intArrayOf(0, 1))
         persistManualEqToDataStore(updated, immediate = false)
@@ -1395,10 +1506,15 @@ object BassAiEngineHub {
         if (updated.size != 10) return
         updated[2] = clamped
         manualEqOverrideLock = true
+        trackMetadataDebounceJob?.cancel()
+        trackAnalysisJob?.cancel()
         _liveState.value = _liveState.value.copy(
             currentUserBandsDb = updated,
             decisionSource = DecisionSource.MANUAL_PRESET,
-            activeProfileLabel = "Estudio Punch"
+            activeProfileLabel = "Ajuste Personalizado",
+            decisionReason = "Ajuste Personalizado activo · Punch protegido.",
+            isAnalyzingAi = false,
+            analyzingTrackTitle = ""
         )
         applyLiveBandsFastPath(intArrayOf(2))
         persistManualEqToDataStore(updated, immediate = false)
@@ -1831,6 +1947,7 @@ class MediaMonitorService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         Log.d(TAG, "NotificationListenerService connected")
+        activeServiceInstance = this
         BassAiEngineHub.ensureInitialized(applicationContext)
         BassAiEngineHub.onServiceStateChanged(true)
         registerMediaSessionListener()
@@ -1839,6 +1956,9 @@ class MediaMonitorService : NotificationListenerService() {
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
         Log.d(TAG, "NotificationListenerService disconnected")
+        if (activeServiceInstance === this) {
+            activeServiceInstance = null
+        }
         unregisterMediaSessionListener()
         BassAiEngineHub.onServiceStateChanged(false)
     }
@@ -1889,6 +2009,9 @@ class MediaMonitorService : NotificationListenerService() {
     }
 
     override fun onDestroy() {
+        if (activeServiceInstance === this) {
+            activeServiceInstance = null
+        }
         unregisterMediaSessionListener()
         BassAiEngineHub.onServiceStateChanged(false)
         super.onDestroy()
@@ -2042,7 +2165,12 @@ class MediaMonitorService : NotificationListenerService() {
             playbackState == null -> true
             pbCode == PlaybackState.STATE_PLAYING ||
                 pbCode == PlaybackState.STATE_BUFFERING ||
-                pbCode == PlaybackState.STATE_NONE -> true
+                pbCode == PlaybackState.STATE_NONE ||
+                pbCode == PlaybackState.STATE_CONNECTING ||
+                pbCode == PlaybackState.STATE_SKIPPING_TO_NEXT ||
+                pbCode == PlaybackState.STATE_SKIPPING_TO_PREVIOUS ||
+                pbCode == PlaybackState.STATE_FAST_FORWARDING ||
+                pbCode == PlaybackState.STATE_REWINDING -> true
             allowPausedDuringTransition && pbCode == PlaybackState.STATE_PAUSED -> true
             else -> false
         }
@@ -2113,6 +2241,16 @@ class MediaMonitorService : NotificationListenerService() {
         "${controller.packageName}:${controller.sessionToken.hashCode()}"
 
     companion object {
+        @Volatile
+        private var activeServiceInstance: MediaMonitorService? = null
+
+        fun refreshActiveSessionsIfConnected() {
+            val svc = activeServiceInstance ?: return
+            svc.serviceScope.launch {
+                svc.refreshActiveMediaSessions()
+            }
+        }
+
         fun isNotificationListenerEnabled(context: Context): Boolean {
             val enabled = Settings.Secure.getString(
                 context.contentResolver,

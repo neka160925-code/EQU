@@ -417,6 +417,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectPreset(presetId: Long?) {
         BassAiEngineHub.applyManualPreset(presetId)
+        if (presetId == null) {
+            _snackbarMessage.value = "🤖 Auto Híbrido activado · Se adaptará automáticamente a cada canción"
+        }
     }
 
     fun updateEqBand(bandIndex: Int, gainDb: Float) {

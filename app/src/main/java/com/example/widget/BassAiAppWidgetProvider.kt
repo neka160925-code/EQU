@@ -151,7 +151,11 @@ class BassAiAppWidgetProvider : AppWidgetProvider() {
                 )
 
                 // Preset button label
-                val modeTag = if (settings.manualPresetId == null) "Auto" else "Preset"
+                val modeTag = when {
+                    settings.manualPresetId != null -> "Preset"
+                    settings.hasManualEqOverride -> "Manual"
+                    else -> "Auto"
+                }
                 setTextViewText(R.id.widget_cycle_preset_btn, "Cambiar ($modeTag)")
 
                 // PendingIntents

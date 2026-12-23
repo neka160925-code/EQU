@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.ai.GeminiTrackClassifier
 import com.example.data.model.DecisionSource
 import com.example.data.model.EqCategory
 import com.example.dsp.AudioDspManager
@@ -85,5 +86,20 @@ class ExampleUnitTest {
     // Re-detecting k2 moves it back to the top without duplicating
     list = BassAiEngineHub.mergeRecentHybridAnalyses(list, item("k2", "Song 2"))
     assertEquals(listOf("k2", "k4", "k3"), list.map { it.songKey })
+  }
+
+  @Test
+  fun geminiModelsAndTrackDebounce_matchCurrentStandardFreeTierAndTiming() {
+    assertEquals("models/gemini-3.5-flash-lite", GeminiTrackClassifier.DEFAULT_GEMINI_MODEL_RESOURCE)
+    assertEquals("models/gemini-3.8-flash", GeminiTrackClassifier.FALLBACK_GEMINI_MODEL_RESOURCE)
+    assertEquals(
+      "models/gemini-3.8-flash",
+      GeminiTrackClassifier.normalizeModelResource("gemini-3.8-flash")
+    )
+    assertEquals(
+      "models/gemini-3.5-flash-lite",
+      GeminiTrackClassifier.normalizeModelResource("models/gemini-2.5-pro")
+    )
+    assertEquals(1_500L, BassAiEngineHub.TRACK_METADATA_DEBOUNCE_MS)
   }
 }

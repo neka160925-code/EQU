@@ -259,6 +259,7 @@ fun StudioTabContent(
             QuickPresetCarousel(
                 presets = uiState.presets,
                 selectedManualPresetId = uiState.settings.manualPresetId,
+                hasManualEqOverride = uiState.settings.hasManualEqOverride,
                 onSelectPreset = onSelectPreset
             )
         }
@@ -585,10 +586,16 @@ private fun ImmersiveNowPlayingCard(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        val primaryHeadline = live.currentTrackTitle.ifBlank { live.activeProfileLabel }
+                        val primaryHeadline = if (live.currentTrackTitle.isNotBlank()) {
+                            "🎵 ${live.currentTrackTitle} · ${live.activeProfileLabel}"
+                        } else {
+                            live.activeProfileLabel
+                        }
                         val accentSubtitle = when {
                             live.currentTrackArtist.isNotBlank() ->
-                                "${live.currentTrackArtist} · ${live.activeProfileLabel}"
+                                "${live.currentTrackArtist} · ${live.decisionSource.labelEs}"
+                            live.currentTrackTitle.isNotBlank() ->
+                                live.decisionSource.labelEs
                             live.isNotificationAccessGranted ->
                                 "Escuchando Spotify y YouTube automáticamente"
                             else ->
@@ -2042,8 +2049,12 @@ private fun BassFrequencyCalibratorCard(
 private fun QuickPresetCarousel(
     presets: List<EqPresetEntity>,
     selectedManualPresetId: Long?,
+    hasManualEqOverride: Boolean,
     onSelectPreset: (Long?) -> Unit
 ) {
+    val isAutoHybridActive = selectedManualPresetId == null && !hasManualEqOverride
+    val isCustomManualActive = selectedManualPresetId == null && hasManualEqOverride
+
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -2056,9 +2067,17 @@ private fun QuickPresetCarousel(
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
-                text = if (selectedManualPresetId == null) "Modo Híbrido Auto" else "Fijado",
+                text = when {
+                    selectedManualPresetId != null -> "Preset Fijado"
+                    hasManualEqOverride -> "Ajuste Personalizado"
+                    else -> "Auto Híbrido Activo"
+                },
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.secondary
+                color = if (isAutoHybridActive) {
+                    MaterialTheme.colorScheme.secondary
+                } else {
+                    MaterialTheme.colorScheme.primary
+                }
             )
         }
 
@@ -2069,9 +2088,8 @@ private fun QuickPresetCarousel(
                 .testTag("quick_presets_carousel")
         ) {
             item(key = "preset_chip_auto_key", contentType = "preset_chip") {
-                val autoSelected = selectedManualPresetId == null
                 FilterChip(
-                    selected = autoSelected,
+                    selected = isAutoHybridActive,
                     onClick = { onSelectPreset(null) },
                     label = {
                         Text(
@@ -2093,6 +2111,34 @@ private fun QuickPresetCarousel(
                     ),
                     modifier = Modifier.testTag("preset_chip_auto")
                 )
+            }
+
+            if (isCustomManualActive) {
+                item(key = "preset_chip_custom_manual_key", contentType = "preset_chip") {
+                    FilterChip(
+                        selected = true,
+                        onClick = { onSelectPreset(null) },
+                        label = {
+                            Text(
+                                text = "Ajuste Personalizado",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.primary,
+                            selectedLeadingIconColor = MaterialTheme.colorScheme.primary
+                        ),
+                        modifier = Modifier.testTag("preset_chip_custom_manual")
+                    )
+                }
             }
 
             items(
