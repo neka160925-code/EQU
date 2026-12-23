@@ -21,6 +21,13 @@ val resolvedGeminiApiKey: String =
     ?: localProperties.getProperty("GEMINI_API_KEY")
     ?: ""
 
+val resolvedGeminiModel: String =
+  (System.getenv("GEMINI_MODEL")
+    ?: project.findProperty("GEMINI_MODEL")?.toString()
+    ?: localProperties.getProperty("GEMINI_MODEL"))
+    ?.takeIf { it.isNotBlank() }
+    ?: "models/gemini-3.5-flash-lite"
+
 val dynamicVersionName: String =
   project.findProperty("versionName")?.toString()?.takeIf { it.isNotBlank() } ?: "1.0.0"
 
@@ -40,6 +47,8 @@ android {
 
     val escapedGeminiKey = resolvedGeminiApiKey.replace("\\", "\\\\").replace("\"", "\\\"")
     buildConfigField("String", "GEMINI_API_KEY", "\"$escapedGeminiKey\"")
+    val escapedGeminiModel = resolvedGeminiModel.replace("\\", "\\\\").replace("\"", "\\\"")
+    buildConfigField("String", "GEMINI_MODEL", "\"$escapedGeminiModel\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -99,6 +108,7 @@ secrets {
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
   ignoreList.add("GEMINI_API_KEY")
+  ignoreList.add("GEMINI_MODEL")
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }

@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.Log
+import com.example.ai.GeminiFreeTierQuotaOrNotFoundException
 import com.example.ai.GeminiTrackClassifier
 import com.example.data.local.ArtistProfileEntity
 import com.example.data.local.UserSettings
@@ -164,6 +165,20 @@ class HybridDecisionEngine(
                     source = DecisionSource.AI_ONLINE,
                     appliedLabel = "${aiResult.category.displayName} · IA",
                     reasonEs = "${aiResult.reasonEs} (${aiResult.modelUsed}, guardado en caché)."
+                )
+            } catch (e: GeminiFreeTierQuotaOrNotFoundException) {
+                Log.w(TAG, "Gemini free-tier status ${e.statusCode}; switching immediately to offline acoustic profile", e)
+                val statusNote = when (e.statusCode) {
+                    429 -> "Límite de cuota gratuita Gemini (429); se aplicó perfil acústico offline."
+                    404 -> "Modelo Gemini no disponible (404); se aplicó perfil acústico offline."
+                    else -> "Gemini no disponible (${e.statusCode}); se aplicó perfil acústico offline."
+                }
+                return buildSmartOfflineDecision(
+                    title = title,
+                    artist = artist,
+                    cachedArtist = cachedArtist,
+                    prefixNote = "",
+                    aiError = statusNote
                 )
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI classification timed out", e)
