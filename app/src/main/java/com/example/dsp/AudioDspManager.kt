@@ -16,7 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlin.math.min
+import kotlin.math.max
 
 private const val TAG = "AudioDspManager"
 
@@ -291,7 +291,8 @@ class AudioDspManager {
             }
             val hwGain = if (hwBands != null && idx < hwBands.size) hwBands[idx] else 0f
             val userGain = if (idx < target.userBandsDb.size) target.userBandsDb[idx] else 0f
-            var raw = hwGain + userGain + extraBassContribution + loudnessContribution
+            val rawBeforeLoudness = hwGain + userGain + extraBassContribution
+            var raw = applyLoudnessToBand(rawBeforeLoudness, loudnessContribution)
             if (idx == 0 && target.hardwareProfile?.highPassCut31Hz == true) {
                 raw = raw.coerceAtMost(-3.5f)
             }
@@ -300,11 +301,9 @@ class AudioDspManager {
             if (clamped > peakBoost) peakBoost = clamped
         }
 
-        // Exact Auto-Headroom: compensate -maxPositiveBandGain to prevent clipping completely
-        val autoPreAmp = -peakBoost
-        val hardwarePreAmp = target.hardwareProfile?.basePreAmpDb ?: FACTORY_NEUTRAL_FLAT.inputGainDb
-        val basePreAmpFloor = min(min(autoPreAmp, hardwarePreAmp), target.preAmpOffsetDb)
-        val targetInputGain = (basePreAmpFloor + target.appGainOffsetDb).coerceIn(-18.0f, 4.0f)
+        // Proportional dynamic Pre-Amp (-max(0f, maxPositiveGain * 0.65f)) eliminates static -12 dB volume drops
+        val dynamicPreAmp = computeDynamicPreAmpDb(peakBoost)
+        val targetInputGain = (dynamicPreAmp + target.appGainOffsetDb).coerceIn(-12.0f, 4.0f)
 
         val snappedBalance = snapBalanceDb(target.balanceDb)
         val (leftInputGain, rightInputGain) = computeChannelInputGains(targetInputGain, snappedBalance)
@@ -494,10 +493,10 @@ class AudioDspManager {
                 1 -> target.loudnessBoost62HzDb
                 else -> 0f
             }
-            var raw = hwBands[idx] +
+            val rawBeforeLoudness = hwBands[idx] +
                 target.userBandsDb.getOrElse(idx) { 0f } +
-                extraBassContribution +
-                loudnessContribution
+                extraBassContribution
+            var raw = applyLoudnessToBand(rawBeforeLoudness, loudnessContribution)
             // Protect Bluetooth speakers below 45 Hz against excursion distortion
             if (idx == 0 && target.hardwareProfile?.highPassCut31Hz == true) {
                 raw = raw.coerceAtMost(-3.5f)
@@ -505,14 +504,11 @@ class AudioDspManager {
             raw.coerceIn(-12f, 12f)
         }
 
-        // Exact Auto-Headroom anti-clipping Pre-Amp: equals -maxPositiveBandGain (e.g., +7.5 dB -> -7.5 dB)
-        // combined with hardware pre-amp floor and per-app level offset.
+        // Proportional dynamic Pre-Amp (-max(0f, maxPositiveGain * 0.65f)) eliminates static -12 dB volume drops
         val maxPositiveBandGain = combinedBands.maxOrNull()?.coerceAtLeast(0f) ?: 0f
-        val autoPreAmp = -maxPositiveBandGain
-        val hardwarePreAmp = target.hardwareProfile?.basePreAmpDb ?: FACTORY_NEUTRAL_FLAT.inputGainDb
-        val basePreAmpFloor = min(min(autoPreAmp, hardwarePreAmp), target.preAmpOffsetDb)
-        val targetInputGain = (basePreAmpFloor + target.appGainOffsetDb)
-            .coerceIn(-18.0f, 4.0f)
+        val dynamicPreAmp = computeDynamicPreAmpDb(maxPositiveBandGain)
+        val targetInputGain = (dynamicPreAmp + target.appGainOffsetDb)
+            .coerceIn(-12.0f, 4.0f)
 
         val mbcActive = target.mbcEnabled && (target.hardwareProfile?.mbcLowFreqActive ?: true)
         val mbcThreshold = target.hardwareProfile?.mbcThresholdDb ?: -16.0f
@@ -729,10 +725,10 @@ class AudioDspManager {
             true,                // inUse
             true,                // enabled
             0,                   // linkGroup 0 links L/R limiter gain reduction to preserve stereo image
-            LIMITER_ATTACK_MS,   // attackTime 5.0 ms
-            LIMITER_RELEASE_MS,  // releaseTime 60.0 ms
-            LIMITER_RATIO,       // ratio 4:1
-            LIMITER_THRESHOLD_DB,// threshold -2.0 dB
+            LIMITER_ATTACK_MS,   // attackTime 8.0 ms
+            LIMITER_RELEASE_MS,  // releaseTime 35.0 ms
+            LIMITER_RATIO,       // ratio 2.0:1
+            LIMITER_THRESHOLD_DB,// threshold -1.0 dB
             0.0f                 // postGain dB
         )
         builder.setLimiterByChannelIndex(0, limiter)
@@ -908,16 +904,31 @@ class AudioDspManager {
     companion object {
         const val SUBSONIC_CUTOFF_HZ: Float = 25f
         const val SUBSONIC_CUT_GAIN_DB: Float = -12.0f
-        const val LIMITER_THRESHOLD_DB: Float = -2.0f
-        const val LIMITER_RATIO: Float = 4.0f
-        const val LIMITER_ATTACK_MS: Float = 5.0f
-        const val LIMITER_RELEASE_MS: Float = 60.0f
+        const val LIMITER_THRESHOLD_DB: Float = -1.0f
+        const val LIMITER_RATIO: Float = 2.0f
+        const val LIMITER_ATTACK_MS: Float = 8.0f
+        const val LIMITER_RELEASE_MS: Float = 35.0f
         const val DEFAULT_TRANSITION_MS: Long = 1_000L
         const val AUTO_HYBRID_TRANSITION_MS: Long = 250L
         const val BLUETOOTH_FADE_IN_MS: Long = 300L
         const val BALANCE_MIN_DB: Float = -3.0f
         const val BALANCE_MAX_DB: Float = 3.0f
         const val BALANCE_STEP_DB: Float = 0.2f
+
+        fun computeDynamicPreAmpDb(maxPositiveGainDb: Float): Float =
+            -max(0f, maxPositiveGainDb * 0.65f)
+
+        fun applyLoudnessToBand(rawBeforeLoudnessDb: Float, loudnessContributionDb: Float): Float {
+            if (loudnessContributionDb == 0f) return rawBeforeLoudnessDb
+            if (loudnessContributionDb > 0f) return rawBeforeLoudnessDb + loudnessContributionDb
+            // At high physical volume (>75%), smoothly trim excess sub-bass without over-cutting negative bands
+            val effectiveTrim = when {
+                rawBeforeLoudnessDb > 0f -> loudnessContributionDb
+                rawBeforeLoudnessDb > -4f -> loudnessContributionDb * ((rawBeforeLoudnessDb + 4f) / 4f)
+                else -> 0f
+            }
+            return rawBeforeLoudnessDb + effectiveTrim
+        }
 
         fun snapBalanceDb(value: Float): Float {
             val clamped = value.coerceIn(BALANCE_MIN_DB, BALANCE_MAX_DB)

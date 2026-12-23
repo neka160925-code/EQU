@@ -129,7 +129,6 @@ fun StudioTabContent(
     onSubBassKnobChanged: (Float) -> Unit,
     onPunchKnobChanged: (Float) -> Unit,
     onKnobChangeFinished: () -> Unit,
-    onMomentaryBypassChanged: (Boolean) -> Unit,
     onExtraBassChanged: (Float) -> Unit,
     onExtraBassChangeFinished: (Float) -> Unit,
     onStereoWidthChanged: (Float) -> Unit,
@@ -269,7 +268,6 @@ fun StudioTabContent(
                 onSubBassKnobChanged = onSubBassKnobChanged,
                 onPunchKnobChanged = onPunchKnobChanged,
                 onKnobChangeFinished = onKnobChangeFinished,
-                onMomentaryBypassChanged = onMomentaryBypassChanged,
                 onExtraBassChanged = onExtraBassChanged,
                 onExtraBassChangeFinished = onExtraBassChangeFinished,
                 onStereoWidthChanged = onStereoWidthChanged,
@@ -1247,7 +1245,7 @@ private fun AdaptiveLoudnessToggleCard(
                     text = if (enabled) {
                         String.format(
                             java.util.Locale.US,
-                            "Vol. %d%% · 31/62 Hz: %+.1f dB (+4.5 dB <40%% · 0 dB >75%%)",
+                            "Vol. %d%% · 31/62 Hz: %+.1f dB (+2.5 dB <45%% · 0 dB 45–75%% · atenúa >75%%)",
                             volumePercent,
                             loudnessBoostDb
                         )

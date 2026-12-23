@@ -23,6 +23,10 @@ data class UserSettings(
     val strictOfflineMode: Boolean = false,
     val globalFallbackMode: Boolean = true,
     val manualPresetId: Long? = null,
+    val hasManualEqOverride: Boolean = false,
+    val manualBandsCsv: String = "",
+    val manualSubBassDb: Float = 0f,
+    val manualPunchDb: Float = 0f,
     val selectedHardwareProfileId: String = HardwareProfileIds.AUTO,
     val extraBassDb: Float = 2.0f,
     val mbcEnabled: Boolean = true,
@@ -64,6 +68,10 @@ class UserPreferencesRepository(private val context: Context) {
         val STRICT_OFFLINE_MODE = booleanPreferencesKey("strict_offline_mode")
         val GLOBAL_FALLBACK_MODE = booleanPreferencesKey("global_fallback_mode")
         val MANUAL_PRESET_ID = longPreferencesKey("manual_preset_id")
+        val HAS_MANUAL_EQ_OVERRIDE = booleanPreferencesKey("has_manual_eq_override")
+        val MANUAL_BANDS_CSV = stringPreferencesKey("manual_bands_csv")
+        val MANUAL_SUB_BASS_DB = floatPreferencesKey("manual_sub_bass_db")
+        val MANUAL_PUNCH_DB = floatPreferencesKey("manual_punch_db")
         val HARDWARE_PROFILE_ID = stringPreferencesKey("hardware_profile_id")
         val EXTRA_BASS_DB = floatPreferencesKey("extra_bass_db")
         val MBC_ENABLED = booleanPreferencesKey("mbc_enabled")
@@ -93,6 +101,10 @@ class UserPreferencesRepository(private val context: Context) {
             strictOfflineMode = prefs[Keys.STRICT_OFFLINE_MODE] ?: false,
             globalFallbackMode = prefs[Keys.GLOBAL_FALLBACK_MODE] ?: true,
             manualPresetId = rawPresetId.takeIf { it >= 0L },
+            hasManualEqOverride = prefs[Keys.HAS_MANUAL_EQ_OVERRIDE] ?: false,
+            manualBandsCsv = prefs[Keys.MANUAL_BANDS_CSV] ?: "",
+            manualSubBassDb = (prefs[Keys.MANUAL_SUB_BASS_DB] ?: 0f).coerceIn(-12f, 12f),
+            manualPunchDb = (prefs[Keys.MANUAL_PUNCH_DB] ?: 0f).coerceIn(-12f, 12f),
             selectedHardwareProfileId = prefs[Keys.HARDWARE_PROFILE_ID] ?: HardwareProfileIds.AUTO,
             extraBassDb = prefs[Keys.EXTRA_BASS_DB] ?: 2.0f,
             mbcEnabled = prefs[Keys.MBC_ENABLED] ?: true,
@@ -136,6 +148,25 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setManualPresetId(presetId: Long?) {
         context.bassAiDataStore.edit { it[Keys.MANUAL_PRESET_ID] = presetId ?: -1L }
+    }
+
+    suspend fun saveManualEqOverride(
+        bandsCsv: String,
+        subBassDb: Float,
+        punchDb: Float
+    ) {
+        context.bassAiDataStore.edit {
+            it[Keys.HAS_MANUAL_EQ_OVERRIDE] = true
+            it[Keys.MANUAL_BANDS_CSV] = bandsCsv
+            it[Keys.MANUAL_SUB_BASS_DB] = subBassDb.coerceIn(-12f, 12f)
+            it[Keys.MANUAL_PUNCH_DB] = punchDb.coerceIn(-12f, 12f)
+        }
+    }
+
+    suspend fun clearManualEqOverride() {
+        context.bassAiDataStore.edit {
+            it[Keys.HAS_MANUAL_EQ_OVERRIDE] = false
+        }
     }
 
     suspend fun setHardwareProfileId(profileId: String) {

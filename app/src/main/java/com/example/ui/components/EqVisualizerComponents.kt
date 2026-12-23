@@ -1167,93 +1167,6 @@ fun TopBarAbBypassButton(
     }
 }
 
-/**
- * Tactile A/B Bypass bar inside the EQ Console:
- * supports both press-and-hold momentary bypass and quick tap-to-toggle without losing the EQ curve.
- */
-@Composable
-fun MomentaryBypassButton(
-    isBypassed: Boolean,
-    onBypassChanged: (Boolean) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val haptic = LocalHapticFeedback.current
-    val latestIsBypassed by rememberUpdatedState(isBypassed)
-    val latestOnBypass by rememberUpdatedState(onBypassChanged)
-    val bgColor by animateColorAsState(
-        targetValue = if (isBypassed) {
-            MaterialTheme.colorScheme.tertiaryContainer
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerHigh
-        },
-        label = "ab_bg"
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (isBypassed) {
-            MaterialTheme.colorScheme.tertiary
-        } else {
-            MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f)
-        },
-        label = "ab_border"
-    )
-    val contentColor = if (isBypassed) {
-        MaterialTheme.colorScheme.tertiary
-    } else {
-        MaterialTheme.colorScheme.onSurface
-    }
-
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(50.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(bgColor)
-            .border(1.5.dp, borderColor, RoundedCornerShape(14.dp))
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    val downTimeMs = System.currentTimeMillis()
-                    val wasBypassed = latestIsBypassed
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    if (!wasBypassed) {
-                        latestOnBypass(true)
-                    }
-                    waitForUpOrCancellation()
-                    val heldMs = System.currentTimeMillis() - downTimeMs
-                    if (heldMs >= 280L) {
-                        latestOnBypass(false)
-                    } else if (wasBypassed) {
-                        latestOnBypass(false)
-                    }
-                }
-            }
-            .testTag("ab_bypass_button"),
-        contentAlignment = Alignment.Center
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.CompareArrows,
-                contentDescription = "Comparar audio original y ecualizado",
-                tint = contentColor,
-                modifier = Modifier.size(20.dp)
-            )
-            Text(
-                text = if (isBypassed) {
-                    "A/B · AUDIO ORIGINAL (SIN EQ)"
-                } else {
-                    "TOCA O MANTÉN A/B · COMPARAR SIN EQ"
-                },
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.Bold,
-                color = contentColor
-            )
-        }
-    }
-}
-
 @Composable
 fun TenBandEqualizerDeck(
     userBandsDb: List<Float>,
@@ -1269,7 +1182,6 @@ fun TenBandEqualizerDeck(
     onSubBassKnobChanged: (Float) -> Unit,
     onPunchKnobChanged: (Float) -> Unit,
     onKnobChangeFinished: () -> Unit,
-    onMomentaryBypassChanged: (Boolean) -> Unit,
     onExtraBassChanged: (Float) -> Unit,
     onExtraBassChangeFinished: (Float) -> Unit,
     onStereoWidthChanged: (Float) -> Unit,
@@ -1423,12 +1335,6 @@ fun TenBandEqualizerDeck(
                 spectrumFlow = spectrumFlow,
                 limiterEnabled = limiterEnabled,
                 onRequestAudioPermission = onRequestAudioPermission
-            )
-
-            // Tactile Momentary A/B Bypass Button
-            MomentaryBypassButton(
-                isBypassed = telemetry.isMomentaryBypassed,
-                onBypassChanged = onMomentaryBypassChanged
             )
 
             // Scroll-Safe Controls Lock Bar (🔒 Bloqueado para Scroll / 🔓 Editar EQ)

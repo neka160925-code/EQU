@@ -23,9 +23,10 @@ data class LoudnessState(
 
 /**
  * Monitors STREAM_MUSIC volume changes via VOLUME_CHANGED_ACTION and calculates
- * real-time Fletcher-Munson loudness compensation on 31 Hz and 62 Hz:
- * - Boosts smoothly up to +4.5 dB when volume is below 40%
- * - Tapers smoothly down to 0.0 dB at and above 75% volume to prevent saturation with the active limiter.
+ * proportional bass compensation on 31 Hz and 62 Hz:
+ * - Low volume (< 45%): smoothly boosts up to +2.5 dB over user base
+ * - Medium volume (45% - 75%): preserves user setting untouched (0.0 dB)
+ * - High volume (> 75%): gradually attenuates excess sub-bass down to -2.5 dB at 100%
  */
 class VolumeLoudnessMonitor(private val context: Context) {
     private val audioManager = context.getSystemService(AudioManager::class.java)
@@ -79,29 +80,45 @@ class VolumeLoudnessMonitor(private val context: Context) {
         val ratio = curVol.toFloat() / maxVol.toFloat()
         val percent = (ratio * 100f).toInt().coerceIn(0, 100)
 
-        // Fletcher-Munson Adaptive Loudness contour for STREAM_MUSIC:
-        // - <= 12% volume: maximum +4.5 dB sub-bass reinforcement on 31 Hz (+3.9 dB on 62 Hz).
-        // - 12% to 40% volume: smooth ease from +4.5 dB down to +2.8 dB.
-        // - 40% to 75% volume: smooth progressive taper from +2.8 dB down to 0.0 dB.
-        // - >= 75% volume: strictly 0.0 dB so the active master limiter never saturates.
-        val boost31: Float = when {
-            ratio <= 0.12f -> 4.5f
-            ratio <= 0.40f -> {
-                val t = (ratio - 0.12f) / 0.28f
-                4.5f - (t * 1.7f) // +4.5 dB -> +2.8 dB
-            }
-            ratio < 0.75f -> {
-                val t = (ratio - 0.40f) / 0.35f
-                (2.8f * (1f - t)).coerceAtLeast(0f) // +2.8 dB -> 0.0 dB
-            }
-            else -> 0.0f
-        }
-        val boost62 = (boost31 * 0.86f).coerceIn(0f, 4.5f)
+        val (boost31, boost62) = computeProportionalBassCurve(ratio)
 
         _state.value = LoudnessState(
             volumePercent = percent,
             boost31HzDb = boost31,
             boost62HzDb = boost62
         )
+    }
+
+    companion object {
+        const val LOW_VOLUME_MAX_BOOST_DB = 2.5f
+        const val HIGH_VOLUME_MAX_ATTENUATION_DB = -2.5f
+
+        /**
+         * Maps physical STREAM_MUSIC volume ratio [0f..1f] to (boost31HzDb, boost62HzDb):
+         * - < 45% (ratio < 0.45): smooth +2.5 dB reinforcement over user base (full +2.5 dB <= 15%, tapering to 0 dB at 45%)
+         * - 45%..75% (0.45 <= ratio <= 0.75): strictly 0.0 dB (user adjustment untouched)
+         * - > 75% (ratio > 0.75): smooth attenuation from 0.0 dB down to -2.5 dB at 100%
+         */
+        fun computeProportionalBassCurve(volumeRatio: Float): Pair<Float, Float> {
+            val ratio = volumeRatio.coerceIn(0f, 1f)
+            val boost31 = when {
+                ratio <= 0.15f -> LOW_VOLUME_MAX_BOOST_DB
+                ratio < 0.45f -> {
+                    val t = (ratio - 0.15f) / 0.30f
+                    LOW_VOLUME_MAX_BOOST_DB * (1f - t)
+                }
+                ratio <= 0.75f -> 0.0f
+                else -> {
+                    val t = ((ratio - 0.75f) / 0.25f).coerceIn(0f, 1f)
+                    HIGH_VOLUME_MAX_ATTENUATION_DB * t
+                }
+            }
+            val boost62 = if (boost31 >= 0f) {
+                (boost31 * 0.80f).coerceIn(0f, LOW_VOLUME_MAX_BOOST_DB)
+            } else {
+                (boost31 * 0.72f).coerceIn(HIGH_VOLUME_MAX_ATTENUATION_DB, 0f)
+            }
+            return boost31 to boost62
+        }
     }
 }

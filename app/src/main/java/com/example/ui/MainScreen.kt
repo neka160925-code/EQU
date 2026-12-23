@@ -349,7 +349,6 @@ fun MainScreen(
                                 onSubBassKnobChanged = viewModel::updateSubBassKnob,
                                 onPunchKnobChanged = viewModel::updatePunchKnob,
                                 onKnobChangeFinished = viewModel::commitInteractiveDspChanges,
-                                onMomentaryBypassChanged = viewModel::setMomentaryBypass,
                                 onExtraBassChanged = viewModel::setExtraBassDb,
                                 onExtraBassChangeFinished = viewModel::commitExtraBassDb,
                                 onStereoWidthChanged = viewModel::setStereoWidthPercent,

@@ -173,7 +173,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             preferences.setDynamicLoudnessEnabled(enabled)
             _snackbarMessage.value = if (enabled) {
-                "Loudness Dinámico (Fletcher-Munson) activado (+4.5 dB <40% · 0 dB >75%)"
+                "Loudness Dinámico activado (+2.5 dB <45% · 0 dB 45–75% · atenuación suave >75%)"
             } else {
                 "Loudness Dinámico (Fletcher-Munson) desactivado"
             }
@@ -622,6 +622,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             // Switch to Auto Hybrid if currently pinned to manual so the user immediately sees the analysis result
+            BassAiEngineHub.clearManualOverrideForAiAnalysis()
+            if (uiState.value.settings.hasManualEqOverride) {
+                preferences.clearManualEqOverride()
+            }
             if (uiState.value.settings.manualPresetId != null) {
                 preferences.setManualPresetId(null)
             }

@@ -31,6 +31,7 @@ import com.example.data.model.EqCategory
 import com.example.data.model.HardwareProfileIds
 import com.example.data.model.normalizeSongKey
 import com.example.data.model.parseBandsCsv
+import com.example.data.model.toBandsCsv
 import com.example.data.repository.BassAiRepository
 import com.example.dsp.AudioDspManager
 import com.example.dsp.AudioSessionReceiver
@@ -193,6 +194,9 @@ object BassAiEngineHub {
     private var liveSpotifyGainOverrideDb: Float? = null
     @Volatile
     private var liveYoutubeGainOverrideDb: Float? = null
+    @Volatile
+    private var manualEqOverrideLock: Boolean = false
+    private var manualEqPersistJob: Job? = null
     private var debouncedSyncJob: Job? = null
 
     @Volatile
@@ -311,17 +315,52 @@ object BassAiEngineHub {
             callModeMonitor.start()
             batterySaverMonitor.start()
 
+            val initialSettings = preferencesRepository.settingsFlow.first()
+            latestSettings = initialSettings
+            manualEqOverrideLock = initialSettings.hasManualEqOverride
+
             val favorite = repository.getFavoriteDefaultPreset()
+            val selectedPreset = initialSettings.manualPresetId?.let { repository.getPresetById(it) }
+            val restoredManualBands = if (initialSettings.hasManualEqOverride && initialSettings.manualBandsCsv.isNotBlank()) {
+                initialSettings.manualBandsCsv.parseBandsCsv().takeIf { it.size == 10 }?.toMutableList()?.apply {
+                    this[0] = initialSettings.manualSubBassDb.coerceIn(-12f, 12f)
+                    this[2] = initialSettings.manualPunchDb.coerceIn(-12f, 12f)
+                }
+            } else {
+                null
+            }
+            val initialBands = restoredManualBands
+                ?: selectedPreset?.bandsCsv?.parseBandsCsv()
+                ?: favorite?.bandsCsv?.parseBandsCsv()
+                ?: _liveState.value.currentUserBandsDb
+            val initialLabel = when {
+                restoredManualBands != null -> "Ajuste Personalizado"
+                selectedPreset != null -> selectedPreset.name
+                else -> favorite?.name ?: _liveState.value.activeProfileLabel
+            }
+            val initialPreAmpOffset = when {
+                restoredManualBands != null -> 0f
+                selectedPreset != null -> selectedPreset.preAmpOffsetDb
+                else -> favorite?.preAmpOffsetDb ?: 0f
+            }
+
             val hasNotifAccess = MediaMonitorService.isNotificationListenerEnabled(appContext)
             val duplicateEffects = SystemAudioEffectDetector.detectPotentialDuplicateEffects()
             _liveState.value = _liveState.value.copy(
-                activeProfileLabel = favorite?.name ?: _liveState.value.activeProfileLabel,
-                currentUserBandsDb = favorite?.bandsCsv?.parseBandsCsv() ?: _liveState.value.currentUserBandsDb,
-                currentPreAmpOffsetDb = favorite?.preAmpOffsetDb ?: 0f,
+                activeProfileLabel = initialLabel,
+                currentUserBandsDb = initialBands,
+                currentPreAmpOffsetDb = initialPreAmpOffset,
+                decisionSource = if (restoredManualBands != null || selectedPreset != null) {
+                    DecisionSource.MANUAL_PRESET
+                } else {
+                    _liveState.value.decisionSource
+                },
                 isOnline = decisionEngine.isInternetAvailable(),
                 isNotificationAccessGranted = hasNotifAccess,
                 detectedSystemAudioEffects = duplicateEffects,
-                decisionReason = if (hasNotifAccess) {
+                decisionReason = if (restoredManualBands != null) {
+                    "Ajuste manual restaurado (Sub-Bass y Punch protegidos)."
+                } else if (hasNotifAccess) {
                     "Escuchando sesiones de Spotify y YouTube en tiempo real."
                 } else {
                     "Activa el acceso a notificaciones para detectar canciones automáticamente."
@@ -418,7 +457,11 @@ object BassAiEngineHub {
                     prev.extraBassDb == settings.extraBassDb &&
                     prev.stereoWidthPercent == settings.stereoWidthPercent &&
                     prev.spotifyGainOffsetDb == settings.spotifyGainOffsetDb &&
-                    prev.youtubeGainOffsetDb == settings.youtubeGainOffsetDb
+                    prev.youtubeGainOffsetDb == settings.youtubeGainOffsetDb &&
+                    prev.hasManualEqOverride == settings.hasManualEqOverride &&
+                    prev.manualBandsCsv == settings.manualBandsCsv &&
+                    prev.manualSubBassDb == settings.manualSubBassDb &&
+                    prev.manualPunchDb == settings.manualPunchDb
                 if (!onlyMetadataPrefsChanged) {
                     recomputeHardwareAndDsp(smooth = !onlyNonDspOrGainChanged)
                 }
@@ -858,8 +901,9 @@ object BassAiEngineHub {
                 val online = decisionEngine.isInternetAvailable()
                 val settings = preferencesRepository.settingsFlow.first()
 
-                // Si el usuario fijó un Preset Manual, solo actualizamos carátula y metadatos sin pisar su EQ
-                if (settings.manualPresetId != null) {
+                // Si el usuario fijó un Preset Manual o ajustó manualmente Sub-Bass/Punch/Bandas,
+                // actualizamos únicamente metadatos y carátula sin sobrescribir su curva manual.
+                if (settings.manualPresetId != null || settings.hasManualEqOverride || manualEqOverrideLock) {
                     _liveState.value = _liveState.value.copy(
                         currentTrackTitle = cleanTitle,
                         currentTrackArtist = cleanArtist,
@@ -1194,7 +1238,10 @@ object BassAiEngineHub {
     }
 
     fun applyManualPreset(presetId: Long?) {
+        manualEqOverrideLock = false
+        manualEqPersistJob?.cancel()
         scope.launch {
+            preferencesRepository.clearManualEqOverride()
             preferencesRepository.setManualPresetId(presetId)
             if (presetId != null) {
                 val preset = repository.getPresetById(presetId)
@@ -1228,17 +1275,24 @@ object BassAiEngineHub {
         }
     }
 
+    fun clearManualOverrideForAiAnalysis() {
+        manualEqOverrideLock = false
+        manualEqPersistJob?.cancel()
+    }
+
     fun updateLiveBand(bandIndex: Int, gainDb: Float) {
         if (bandIndex !in 0..9) return
         val updated = _liveState.value.currentUserBandsDb.toMutableList()
         if (updated.size != 10) return
         updated[bandIndex] = gainDb.coerceIn(-12f, 12f)
+        manualEqOverrideLock = true
         _liveState.value = _liveState.value.copy(
             currentUserBandsDb = updated,
             decisionSource = DecisionSource.MANUAL_PRESET,
             activeProfileLabel = "Ajuste Personalizado"
         )
         applyLiveBandsFastPath(intArrayOf(bandIndex))
+        persistManualEqToDataStore(updated, immediate = false)
         scheduleDebouncedDspSync()
     }
 
@@ -1251,12 +1305,14 @@ object BassAiEngineHub {
         if (updated.size != 10) return
         updated[0] = clamped
         updated[1] = (clamped * 0.90f).coerceIn(-12f, 12f)
+        manualEqOverrideLock = true
         _liveState.value = _liveState.value.copy(
             currentUserBandsDb = updated,
             decisionSource = DecisionSource.MANUAL_PRESET,
             activeProfileLabel = "Estudio Sub-Bass"
         )
         applyLiveBandsFastPath(intArrayOf(0, 1))
+        persistManualEqToDataStore(updated, immediate = false)
         scheduleDebouncedDspSync()
     }
 
@@ -1268,12 +1324,14 @@ object BassAiEngineHub {
         val updated = _liveState.value.currentUserBandsDb.toMutableList()
         if (updated.size != 10) return
         updated[2] = clamped
+        manualEqOverrideLock = true
         _liveState.value = _liveState.value.copy(
             currentUserBandsDb = updated,
             decisionSource = DecisionSource.MANUAL_PRESET,
             activeProfileLabel = "Estudio Punch"
         )
         applyLiveBandsFastPath(intArrayOf(2))
+        persistManualEqToDataStore(updated, immediate = false)
         scheduleDebouncedDspSync()
     }
 
@@ -1328,12 +1386,36 @@ object BassAiEngineHub {
         applyLiveBandsFastPath(intArrayOf())
     }
 
+    private fun persistManualEqToDataStore(
+        bands: List<Float>,
+        immediate: Boolean
+    ) {
+        if (!initialized || bands.size != 10) return
+        val csv = bands.toBandsCsv()
+        val subBass = bands.getOrElse(0) { 0f }
+        val punch = bands.getOrElse(2) { 0f }
+        manualEqPersistJob?.cancel()
+        manualEqPersistJob = scope.launch {
+            if (!immediate) {
+                delay(40L)
+            }
+            preferencesRepository.saveManualEqOverride(
+                bandsCsv = csv,
+                subBassDb = subBass,
+                punchDb = punch
+            )
+        }
+    }
+
     /**
      * Called when the user releases an EQ fader, rotary knob, or gain slider to flush
-     * secondary DSP state and refresh Quick Settings Tile / Home Widget once on Dispatchers.IO.
+     * manual EQ adjustments immediately to DataStore and refresh Quick Settings Tile / Home Widget.
      */
     fun commitInteractiveDspChanges() {
         debouncedSyncJob?.cancel()
+        if (initialized && manualEqOverrideLock) {
+            persistManualEqToDataStore(_liveState.value.currentUserBandsDb, immediate = true)
+        }
         scope.launch {
             if (!initialized) return@launch
             BassAiQuickTileService.requestTileUpdate(appContext)
@@ -1381,12 +1463,15 @@ object BassAiEngineHub {
     }
 
     fun resetFlatBands() {
+        val flatBands = List(10) { 0f }
+        manualEqOverrideLock = true
         _liveState.value = _liveState.value.copy(
-            currentUserBandsDb = List(10) { 0f },
+            currentUserBandsDb = flatBands,
             currentPreAmpOffsetDb = 0f,
             decisionSource = DecisionSource.MANUAL_PRESET,
             activeProfileLabel = "Plano (0 dB)"
         )
+        persistManualEqToDataStore(flatBands, immediate = true)
         recomputeHardwareAndDsp(smooth = true)
     }
 
