@@ -9,6 +9,8 @@ import com.example.data.model.DecisionSource
 import com.example.data.model.EqCategory
 import com.example.data.model.normalizeArtistKey
 import com.example.data.model.normalizeSongKey
+import com.example.data.model.parseBandsCsv
+import com.example.data.model.toBandsCsv
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -71,10 +73,16 @@ class BassAiRepository(private val database: AppDatabase) {
         category: EqCategory,
         source: DecisionSource,
         reason: String,
-        confidence: Float = 0.92f
+        confidence: Float = 0.92f,
+        bandsDb: List<Float> = category.curveDb,
+        subBassDb: Float = bandsDb.getOrElse(0) { 0f },
+        punchDb: Float = bandsDb.getOrElse(2) { 0f }
     ) = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val songKey = normalizeSongKey(artist, title)
+        val normalizedBands = if (bandsDb.size == 10) bandsDb else category.curveDb
+        val bandsCsv = normalizedBands.toBandsCsv()
+
         songDao.upsert(
             SongClassificationEntity(
                 songKey = songKey,
@@ -84,6 +92,9 @@ class BassAiRepository(private val database: AppDatabase) {
                 source = source.name,
                 reason = reason,
                 confidence = confidence,
+                bandsCsv = bandsCsv,
+                subBassDb = subBassDb,
+                punchDb = punchDb,
                 updatedAt = now
             )
         )
@@ -103,6 +114,26 @@ class BassAiRepository(private val database: AppDatabase) {
                 EqCategory.BALANCED to balanced
             ).maxByOrNull { it.second }?.first ?: category
 
+            val blendedBands = if (existing != null && existing.bandsCsv.isNotBlank()) {
+                val prevBands = existing.bandsCsv.parseBandsCsv()
+                List(10) { idx ->
+                    ((prevBands.getOrElse(idx) { 0f } * 0.65f) + (normalizedBands.getOrElse(idx) { 0f } * 0.35f))
+                        .coerceIn(-6.0f, 8.5f)
+                }
+            } else {
+                normalizedBands
+            }
+            val blendedSubBass = if (existing != null && existing.bandsCsv.isNotBlank()) {
+                ((existing.subBassDb * 0.65f) + (subBassDb * 0.35f)).coerceIn(-6.0f, 8.5f)
+            } else {
+                subBassDb
+            }
+            val blendedPunch = if (existing != null && existing.bandsCsv.isNotBlank()) {
+                ((existing.punchDb * 0.65f) + (punchDb * 0.35f)).coerceIn(-6.0f, 8.5f)
+            } else {
+                punchDb
+            }
+
             artistDao.upsert(
                 ArtistProfileEntity(
                     artistKey = artistKey,
@@ -113,6 +144,9 @@ class BassAiRepository(private val database: AppDatabase) {
                     punchyVotes = punchy,
                     vocalVotes = vocal,
                     balancedVotes = balanced,
+                    bandsCsv = blendedBands.toBandsCsv(),
+                    subBassDb = blendedSubBass,
+                    punchDb = blendedPunch,
                     updatedAt = now
                 )
             )
@@ -185,6 +219,9 @@ class BassAiRepository(private val database: AppDatabase) {
                     put("source", song.source)
                     put("reason", song.reason)
                     put("confidence", song.confidence.toDouble())
+                    put("bandsCsv", song.bandsCsv)
+                    put("subBassDb", song.subBassDb.toDouble())
+                    put("punchDb", song.punchDb.toDouble())
                     put("updatedAt", song.updatedAt)
                 }
             )
@@ -203,6 +240,9 @@ class BassAiRepository(private val database: AppDatabase) {
                     put("punchyVotes", artist.punchyVotes)
                     put("vocalVotes", artist.vocalVotes)
                     put("balancedVotes", artist.balancedVotes)
+                    put("bandsCsv", artist.bandsCsv)
+                    put("subBassDb", artist.subBassDb.toDouble())
+                    put("punchDb", artist.punchDb.toDouble())
                     put("updatedAt", artist.updatedAt)
                 }
             )
@@ -280,6 +320,9 @@ class BassAiRepository(private val database: AppDatabase) {
                         source = DecisionSource.fromNameOrDefault(obj.optString("source")).name,
                         reason = obj.optString("reason", "Importado desde respaldo JSON"),
                         confidence = obj.optDouble("confidence", 0.9).toFloat(),
+                        bandsCsv = obj.optString("bandsCsv", ""),
+                        subBassDb = obj.optDouble("subBassDb", 0.0).toFloat(),
+                        punchDb = obj.optDouble("punchDb", 0.0).toFloat(),
                         updatedAt = obj.optLong("updatedAt", System.currentTimeMillis())
                     )
                 )
@@ -306,6 +349,9 @@ class BassAiRepository(private val database: AppDatabase) {
                         punchyVotes = obj.optInt("punchyVotes", 0),
                         vocalVotes = obj.optInt("vocalVotes", 0),
                         balancedVotes = obj.optInt("balancedVotes", 0),
+                        bandsCsv = obj.optString("bandsCsv", ""),
+                        subBassDb = obj.optDouble("subBassDb", 0.0).toFloat(),
+                        punchDb = obj.optDouble("punchDb", 0.0).toFloat(),
                         updatedAt = obj.optLong("updatedAt", System.currentTimeMillis())
                     )
                 )

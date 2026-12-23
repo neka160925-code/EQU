@@ -12,6 +12,9 @@ data class SongClassificationEntity(
     val source: String,
     val reason: String,
     val confidence: Float = 0.9f,
+    val bandsCsv: String = "",
+    val subBassDb: Float = 0f,
+    val punchDb: Float = 0f,
     val updatedAt: Long = System.currentTimeMillis()
 )
 
@@ -25,6 +28,9 @@ data class ArtistProfileEntity(
     val punchyVotes: Int = 0,
     val vocalVotes: Int = 0,
     val balancedVotes: Int = 0,
+    val bandsCsv: String = "",
+    val subBassDb: Float = 0f,
+    val punchDb: Float = 0f,
     val updatedAt: Long = System.currentTimeMillis()
 )
 

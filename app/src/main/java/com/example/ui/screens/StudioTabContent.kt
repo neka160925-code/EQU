@@ -622,6 +622,42 @@ private fun ImmersiveNowPlayingCard(
                     }
                 }
 
+                AnimatedVisibility(visible = live.isAnalyzingAi) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f),
+                                RoundedCornerShape(10.dp)
+                            )
+                            .testTag("auto_hybrid_analyzing_indicator")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                            val targetSongLabel = live.analyzingTrackTitle.ifBlank { live.currentTrackTitle }
+                            Text(
+                                text = "🤖 Analizando: $targetSongLabel...",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.secondary,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
                 // Full-width vertically stacked App/Session & Audio Output Selector rows
                 Column(
                     modifier = Modifier.fillMaxWidth(),

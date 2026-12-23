@@ -913,6 +913,7 @@ class AudioDspManager {
         const val LIMITER_ATTACK_MS: Float = 5.0f
         const val LIMITER_RELEASE_MS: Float = 60.0f
         const val DEFAULT_TRANSITION_MS: Long = 1_000L
+        const val AUTO_HYBRID_TRANSITION_MS: Long = 250L
         const val BLUETOOTH_FADE_IN_MS: Long = 300L
         const val BALANCE_MIN_DB: Float = -3.0f
         const val BALANCE_MAX_DB: Float = 3.0f
