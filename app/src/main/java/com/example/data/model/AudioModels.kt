@@ -57,7 +57,8 @@ enum class DecisionSource(val labelEs: String) {
     ROOM_SONG_CACHE("Caché Offline"),
     ROOM_ARTIST_CACHE("Caché Offline"),
     AI_ONLINE("IA Online"),
-    KEYWORD_OFFLINE("Caché Offline");
+    KEYWORD_OFFLINE("Caché Offline"),
+    AI_FALLBACK_OFFLINE("Fallback IA · Local");
 
     companion object {
         fun fromNameOrDefault(raw: String?): DecisionSource {

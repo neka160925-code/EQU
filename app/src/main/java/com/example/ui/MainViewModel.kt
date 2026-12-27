@@ -327,6 +327,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         BassAiEngineHub.onAudioPermissionChanged()
     }
 
+    fun onAppResumed() {
+        BassAiEngineHub.onAppResumed()
+    }
+
+    fun retryOnlineConnection() {
+        val feedback = BassAiEngineHub.retryOnlineConnection()
+        _snackbarMessage.value = feedback
+    }
+
     fun completeOnboarding() {
         viewModelScope.launch(Dispatchers.IO) {
             preferences.setOnboardingCompleted(true)

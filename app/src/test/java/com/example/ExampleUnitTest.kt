@@ -1,5 +1,7 @@
 package com.example
 
+import com.example.ai.GeminiFreeTierQuotaOrNotFoundException
+import com.example.ai.GeminiHttpStatusException
 import com.example.ai.GeminiTrackClassifier
 import com.example.data.model.DecisionSource
 import com.example.data.model.EqCategory
@@ -7,13 +9,18 @@ import com.example.dsp.AudioDspManager
 import com.example.dsp.LimiterLedZone
 import com.example.dsp.LimiterMeterEvaluator
 import com.example.dsp.VolumeLoudnessMonitor
+import com.example.service.AiNetworkStatus
 import com.example.service.BassAiEngineHub
+import com.example.service.NetworkConnectivityMonitor
+import com.example.service.NetworkTransportKind
 import com.example.service.RecentHybridTrackAnalysis
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 
 class ExampleUnitTest {
   @Test
@@ -222,5 +229,64 @@ class ExampleUnitTest {
     // dynamic(-5.2) + preAmpOffset(-1.0) + preGainTrim(-1.5) = -7.7 dB
     assertEquals(-7.7f, withoutAutoTrim, 0.01f)
     assertFalse(withAutoTrim == withoutAutoTrim)
+  }
+
+  @Test
+  fun networkConnectivityEvaluator_treatsCellular4gVolteAsOnlineEvenWhenOsValidationIsPending() {
+    val cellularUnvalidated = NetworkConnectivityMonitor.evaluateCapabilities(
+      hasInternet = true,
+      isValidated = false,
+      isCaptivePortal = false,
+      isNotSuspended = true,
+      isMetered = true,
+      transport = NetworkTransportKind.CELLULAR
+    )
+    assertTrue("4G/VoLTE cellular with NET_CAPABILITY_INTERNET must be treated as online", cellularUnvalidated.isOnline)
+    assertEquals(NetworkTransportKind.CELLULAR, cellularUnvalidated.transport)
+
+    val captivePortal = NetworkConnectivityMonitor.evaluateCapabilities(
+      hasInternet = true,
+      isValidated = false,
+      isCaptivePortal = true,
+      isNotSuspended = true,
+      isMetered = false,
+      transport = NetworkTransportKind.WIFI
+    )
+    assertFalse("Captive portal must not be treated as usable online", captivePortal.isOnline)
+
+    val suspendedCellular = NetworkConnectivityMonitor.evaluateCapabilities(
+      hasInternet = true,
+      isValidated = true,
+      isCaptivePortal = false,
+      isNotSuspended = false,
+      isMetered = true,
+      transport = NetworkTransportKind.CELLULAR
+    )
+    assertFalse("Suspended cellular link must be offline until resumed", suspendedCellular.isOnline)
+  }
+
+  @Test
+  fun geminiErrorDiagnostics_separateTimeoutDnsAuthAndQuotaClearly() {
+    val authDiag = GeminiTrackClassifier.classifyThrowableToDiagnostic(
+      GeminiHttpStatusException(403, "models/gemini-3.5-flash-lite", "HTTP 403 API key invalid")
+    )
+    assertEquals(AiNetworkStatus.AUTH_ERROR, authDiag.status)
+    assertEquals(403, authDiag.httpCode)
+
+    val quotaDiag = GeminiTrackClassifier.classifyThrowableToDiagnostic(
+      GeminiFreeTierQuotaOrNotFoundException(429, "HTTP 429 quota exceeded")
+    )
+    assertEquals(AiNetworkStatus.QUOTA_OR_RATE_LIMIT, quotaDiag.status)
+    assertEquals(429, quotaDiag.httpCode)
+
+    val timeoutDiag = GeminiTrackClassifier.classifyThrowableToDiagnostic(
+      SocketTimeoutException("Read timed out")
+    )
+    assertEquals(AiNetworkStatus.TIMEOUT, timeoutDiag.status)
+
+    val dnsDiag = GeminiTrackClassifier.classifyThrowableToDiagnostic(
+      UnknownHostException("Unable to resolve host generativelanguage.googleapis.com")
+    )
+    assertEquals(AiNetworkStatus.DNS_OR_SOCKET_ERROR, dnsDiag.status)
   }
 }

@@ -99,6 +99,8 @@ import com.example.dsp.AudioTransportType
 import com.example.dsp.BassToneCalibrator
 import com.example.dsp.SpectrumMeterState
 import com.example.dsp.ToneCalibrationState
+import com.example.service.AiNetworkDiagnostic
+import com.example.service.AiNetworkStatus
 import com.example.service.RecentHybridTrackAnalysis
 import com.example.ui.BassAiUiState
 import com.example.ui.components.MiniEqCurveSparkline
@@ -142,6 +144,7 @@ fun StudioTabContent(
     onResetFlat: () -> Unit,
     onOpenSavePresetDialog: () -> Unit,
     onAnalyzeTrack: (String, String) -> Unit,
+    onRetryConnection: () -> Unit,
     onDismissAiError: () -> Unit,
     onOpenNotificationSettings: () -> Unit,
     modifier: Modifier = Modifier
@@ -191,7 +194,11 @@ fun StudioTabContent(
                 StrictOfflineToggleCard(
                     strictOffline = uiState.settings.strictOfflineMode,
                     isOnline = uiState.liveState.isOnline,
-                    onToggle = onToggleStrictOffline
+                    networkTransportLabel = uiState.liveState.networkTransportLabel,
+                    networkValidationNote = uiState.liveState.networkValidationNote,
+                    diagnostic = uiState.liveState.lastNetworkDiagnostic,
+                    onToggle = onToggleStrictOffline,
+                    onRetryConnection = onRetryConnection
                 )
                 AdaptiveLoudnessToggleCard(
                     enabled = uiState.settings.dynamicLoudnessEnabled,
@@ -216,7 +223,7 @@ fun StudioTabContent(
             }
         }
 
-        // 3. AI Error Banner (Transparent propagation per Firebase AI Logic contract)
+        // 3. AI / Network Error Banner (Separates API/network failures from offline cache + quick Retry)
         item(key = "studio_ai_error", contentType = "ai_error_banner") {
             AnimatedVisibility(visible = !uiState.liveState.aiErrorMessage.isNullOrBlank()) {
                 Surface(
@@ -226,28 +233,51 @@ fun StudioTabContent(
                         .fillMaxWidth()
                         .testTag("ai_error_banner")
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.WarningAmber,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error
-                        )
-                        Text(
-                            text = uiState.liveState.aiErrorMessage.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(onClick = onDismissAiError) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
                             Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Cerrar aviso de error",
-                                tint = MaterialTheme.colorScheme.onErrorContainer
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error
                             )
+                            Text(
+                                text = uiState.liveState.aiErrorMessage.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = onDismissAiError) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Cerrar aviso de error",
+                                    tint = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            FilledTonalButton(
+                                onClick = onRetryConnection,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("ai_error_retry_connection_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Reintentar conexión")
+                            }
                         }
                     }
                 }
@@ -365,6 +395,11 @@ private fun ImmersiveNowPlayingCard(
             MaterialTheme.colorScheme.secondary,
             MaterialTheme.colorScheme.secondaryContainer,
             Icons.Rounded.AutoAwesome
+        )
+        DecisionSource.AI_FALLBACK_OFFLINE -> Triple(
+            MaterialTheme.colorScheme.error,
+            MaterialTheme.colorScheme.errorContainer,
+            Icons.Rounded.WarningAmber
         )
         DecisionSource.ROOM_SONG_CACHE,
         DecisionSource.ROOM_ARTIST_CACHE,
@@ -1165,6 +1200,7 @@ private fun RecentHybridTracksCard(
                 visibleTracks.forEachIndexed { index, track ->
                     val rowAccent = when (track.source) {
                         DecisionSource.AI_ONLINE -> MaterialTheme.colorScheme.primary
+                        DecisionSource.AI_FALLBACK_OFFLINE -> MaterialTheme.colorScheme.error
                         DecisionSource.ROOM_SONG_CACHE,
                         DecisionSource.ROOM_ARTIST_CACHE,
                         DecisionSource.KEYWORD_OFFLINE -> MaterialTheme.colorScheme.secondary
@@ -1291,8 +1327,19 @@ private fun NotificationAccessBannerCard(
 private fun StrictOfflineToggleCard(
     strictOffline: Boolean,
     isOnline: Boolean,
-    onToggle: (Boolean) -> Unit
+    networkTransportLabel: String,
+    networkValidationNote: String,
+    diagnostic: AiNetworkDiagnostic,
+    onToggle: (Boolean) -> Unit,
+    onRetryConnection: () -> Unit
 ) {
+    val hasApiFailure = !strictOffline && diagnostic.isFailure && diagnostic.status != AiNetworkStatus.NO_INTERNET
+    val statusBorderColor = when {
+        strictOffline -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)
+        hasApiFailure -> MaterialTheme.colorScheme.error.copy(alpha = 0.65f)
+        isOnline -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.50f)
+        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+    }
     Surface(
         color = if (strictOffline) {
             MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f)
@@ -1302,62 +1349,106 @@ private fun StrictOfflineToggleCard(
         shape = MaterialTheme.shapes.medium,
         modifier = Modifier
             .fillMaxWidth()
-            .border(
-                1.dp,
-                if (strictOffline) {
-                    MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)
-                } else {
-                    MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
-                },
-                MaterialTheme.shapes.medium
-            )
+            .border(1.dp, statusBorderColor, MaterialTheme.shapes.medium)
             .clickable { onToggle(!strictOffline) }
             .testTag("strict_offline_card")
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(
-                imageVector = Icons.Rounded.CloudOff,
-                contentDescription = null,
-                tint = if (strictOffline) {
-                    MaterialTheme.colorScheme.tertiary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                modifier = Modifier.size(22.dp)
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.strict_offline_title),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = if (strictOffline) {
-                        "100% Offline: Room + Reglas locales sin usar datos"
-                    } else if (isOnline) {
-                        "Híbrido listo: Caché Room primero, IA solo en canciones nuevas"
-                    } else {
-                        "Sin red detectada: operando automáticamente 100% offline"
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = when {
+                        strictOffline -> Icons.Rounded.CloudOff
+                        hasApiFailure -> Icons.Rounded.WarningAmber
+                        isOnline -> Icons.Rounded.AutoAwesome
+                        else -> Icons.Rounded.CloudOff
                     },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    contentDescription = null,
+                    tint = when {
+                        strictOffline -> MaterialTheme.colorScheme.tertiary
+                        hasApiFailure -> MaterialTheme.colorScheme.error
+                        isOnline -> MaterialTheme.colorScheme.secondary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.size(22.dp)
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = stringResource(R.string.strict_offline_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = when {
+                            strictOffline ->
+                                "100% Offline: Room + Reglas locales sin usar datos"
+                            hasApiFailure ->
+                                "Red activa ($networkTransportLabel) · ${diagnostic.summaryEs}"
+                            isOnline ->
+                                "IA Online lista ($networkTransportLabel) · Caché Room primero, IA en pistas nuevas"
+                            else ->
+                                "Sin internet ($networkValidationNote) · Operando en respaldo local"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (hasApiFailure) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Switch(
+                    checked = strictOffline,
+                    onCheckedChange = onToggle,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = MaterialTheme.colorScheme.onTertiary,
+                        checkedTrackColor = MaterialTheme.colorScheme.tertiary
+                    ),
+                    modifier = Modifier.testTag("strict_offline_switch")
                 )
             }
-            Switch(
-                checked = strictOffline,
-                onCheckedChange = onToggle,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = MaterialTheme.colorScheme.onTertiary,
-                    checkedTrackColor = MaterialTheme.colorScheme.tertiary
-                ),
-                modifier = Modifier.testTag("strict_offline_switch")
-            )
+
+            if (!strictOffline && (!isOnline || hasApiFailure)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = diagnostic.detailMessage?.takeIf { it.isNotBlank() } ?: networkValidationNote,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = onRetryConnection,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("studio_retry_connection_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Reintentar")
+                    }
+                }
+            }
         }
     }
 }

@@ -25,18 +25,31 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.NoRouteToHostException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
+import com.example.service.AiNetworkDiagnostic
+import com.example.service.AiNetworkStatus
 
 private const val TAG = "GeminiTrackClassifier"
-private const val PRIMARY_TIMEOUT_MS = 18_000L
-private const val FALLBACK_TIMEOUT_MS = 22_000L
+private const val HTTP_CONNECT_TIMEOUT_MS = 12_000
+private const val HTTP_READ_TIMEOUT_MS = 18_000
+private const val PRIMARY_TIMEOUT_MS = 20_000L
+private const val FALLBACK_TIMEOUT_MS = 16_000L
 private const val QUOTA_COOLDOWN_MS = 30_000L
 private const val MIN_BAND_GAIN_DB = -6.0f
 private const val MAX_BAND_GAIN_DB = 8.5f
 
 private val QUOTA_HTTP_STATUS_REGEX = Regex("\\b429\\b")
 private val NOT_FOUND_HTTP_STATUS_REGEX = Regex("\\b404\\b")
+private val AUTH_HTTP_STATUS_REGEX = Regex("\\b(401|403)\\b")
+private val GENERIC_HTTP_STATUS_REGEX = Regex("\\bHTTP\\s+(\\d{3})\\b", RegexOption.IGNORE_CASE)
 private val TRANSIENT_OVERLOAD_STATUS_REGEX = Regex("\\b(?:503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403|404|429)\\b")
 private val QUOTA_ERROR_PHRASES = listOf(
@@ -64,6 +77,17 @@ class GeminiFreeTierQuotaOrNotFoundException(
     cause: Throwable? = null
 ) : Exception(message, cause)
 
+/**
+ * Señala una respuesta HTTP no exitosa específica (ej. 400, 401, 403, 500, 503) desde Gemini REST API
+ * para reportar diagnóstico claro sin reintentos silenciosos infinitos.
+ */
+class GeminiHttpStatusException(
+    val statusCode: Int,
+    val modelResource: String,
+    message: String,
+    cause: Throwable? = null
+) : Exception(message, cause)
+
 data class AiClassificationResult(
     val category: EqCategory,
     val bandsDb: List<Float>,
@@ -79,6 +103,10 @@ class GeminiTrackClassifier(
 ) {
     @Volatile
     private var quotaCooldownUntilMs: Long = 0L
+
+    fun resetRetryCooldowns() {
+        quotaCooldownUntilMs = 0L
+    }
 
     fun hasApiKey(): Boolean = BuildConfig.GEMINI_API_KEY.isNotBlank()
 
@@ -293,9 +321,20 @@ class GeminiTrackClassifier(
             } else {
                 throw e
             }
-        } catch (e: Exception) {
-            if (!hasDistinctFallback) throw e
-            Log.w(TAG, "Gemini REST ($primaryResource) failed (${e.message}); trying $fallbackResource", e)
+        } catch (e: GeminiHttpStatusException) {
+            // Fail fast on 400/401/403 (auth/request errors); only try fallback model once on 503/504 overload
+            val isOverload = e.statusCode == 503 || e.statusCode == 504
+            if (!isOverload || !hasDistinctFallback) throw e
+            Log.w(TAG, "Gemini REST ($primaryResource) returned HTTP ${e.statusCode}; trying $fallbackResource once", e)
+            val fallbackOut = withTimeout(FALLBACK_TIMEOUT_MS) {
+                executeRestRequest(modelResource = fallbackResource, apiKey = apiKey, prompt = prompt)
+            }
+            fallbackOut to stripModelsPrefix(fallbackResource)
+        } catch (e: IOException) {
+            // On mobile DNS/socket/SSL failures, do NOT silently retry a second model (avoids double delay)
+            val isTimeout = e is SocketTimeoutException
+            if (!isTimeout || !hasDistinctFallback) throw e
+            Log.w(TAG, "Gemini REST ($primaryResource) socket timeout; trying $fallbackResource once", e)
             val fallbackOut = withTimeout(FALLBACK_TIMEOUT_MS) {
                 executeRestRequest(modelResource = fallbackResource, apiKey = apiKey, prompt = prompt)
             }
@@ -310,10 +349,13 @@ class GeminiTrackClassifier(
         )
         val conn = (endpoint.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 10_000
-            readTimeout = 15_000
+            connectTimeout = HTTP_CONNECT_TIMEOUT_MS
+            readTimeout = HTTP_READ_TIMEOUT_MS
+            useCaches = false
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            // Prevent hanging on stale keep-alive sockets after Wi-Fi -> 4G/VoLTE IP transitions
+            setRequestProperty("Connection", "close")
             setRequestProperty("x-goog-api-key", apiKey)
         }
 
@@ -391,7 +433,11 @@ class GeminiTrackClassifier(
                 )
             }
             if (code !in 200..299) {
-                throw IllegalStateException("HTTP $code en Gemini API ($normalizedResource): ${body.take(220)}")
+                throw GeminiHttpStatusException(
+                    statusCode = code,
+                    modelResource = normalizedResource,
+                    message = "HTTP $code en Gemini API ($normalizedResource): ${body.take(220)}"
+                )
             }
             val root = JSONObject(body)
             val candidates = root.optJSONArray("candidates")
@@ -586,5 +632,124 @@ class GeminiTrackClassifier(
             modelResource.trim().removePrefix("models/").ifBlank {
                 DEFAULT_GEMINI_MODEL_RESOURCE.removePrefix("models/")
             }
+
+        /**
+         * Translates any network/API exception into a structured [AiNetworkDiagnostic]
+         * separating network timeouts, DNS/socket failures, HTTP 401/403/404/429, and generic API errors.
+         */
+        fun classifyThrowableToDiagnostic(
+            throwable: Throwable,
+            nowMs: Long = System.currentTimeMillis()
+        ): AiNetworkDiagnostic {
+            val rootCause = generateSequence(throwable) { it.cause }.lastOrNull() ?: throwable
+            val msg = (throwable.message ?: rootCause.message).orEmpty().trim()
+            val lower = msg.lowercase()
+
+            return when {
+                throwable is GeminiFreeTierQuotaOrNotFoundException && throwable.statusCode == 429 ->
+                    AiNetworkDiagnostic(
+                        status = AiNetworkStatus.QUOTA_OR_RATE_LIMIT,
+                        httpCode = 429,
+                        summaryEs = "HTTP 429 · Límite de cuota gratuita Gemini",
+                        detailMessage = msg.take(180).ifBlank { "Demasiadas peticiones (429). Perfil local aplicado sin cortar audio." },
+                        updatedAtMs = nowMs
+                    )
+
+                throwable is GeminiFreeTierQuotaOrNotFoundException && throwable.statusCode == 404 ->
+                    AiNetworkDiagnostic(
+                        status = AiNetworkStatus.MODEL_NOT_FOUND,
+                        httpCode = 404,
+                        summaryEs = "HTTP 404 · Modelo Gemini no disponible",
+                        detailMessage = msg.take(180).ifBlank { "El modelo configurado devolvió 404." },
+                        updatedAtMs = nowMs
+                    )
+
+                throwable is GeminiHttpStatusException && (throwable.statusCode == 401 || throwable.statusCode == 403) ->
+                    AiNetworkDiagnostic(
+                        status = AiNetworkStatus.AUTH_ERROR,
+                        httpCode = throwable.statusCode,
+                        summaryEs = "HTTP ${throwable.statusCode} · Clave/permiso API rechazado",
+                        detailMessage = msg.take(180),
+                        updatedAtMs = nowMs
+                    )
+
+                throwable is GeminiHttpStatusException ->
+                    AiNetworkDiagnostic(
+                        status = AiNetworkStatus.API_ERROR,
+                        httpCode = throwable.statusCode,
+                        summaryEs = "HTTP ${throwable.statusCode} · Respuesta de error de Gemini API",
+                        detailMessage = msg.take(180),
+                        updatedAtMs = nowMs
+                    )
+
+                throwable is TimeoutCancellationException ||
+                    rootCause is SocketTimeoutException ||
+                    throwable is RequestTimeoutException ||
+                    "timed out" in lower || "timeout" in lower ->
+                    AiNetworkDiagnostic(
+                        status = AiNetworkStatus.TIMEOUT,
+                        httpCode = null,
+                        summaryEs = "Timeout en red móvil (sin respuesta a tiempo)",
+                        detailMessage = msg.take(180).ifBlank { "La consulta online excedió el tiempo de espera; DSP sigue activo." },
+                        updatedAtMs = nowMs
+                    )
+
+                rootCause is UnknownHostException || "unable to resolve host" in lower || "dns" in lower ->
+                    AiNetworkDiagnostic(
+                        status = AiNetworkStatus.DNS_OR_SOCKET_ERROR,
+                        httpCode = null,
+                        summaryEs = "Error DNS en datos móviles (no se resolvió el servidor)",
+                        detailMessage = msg.take(180).ifBlank { rootCause.javaClass.simpleName },
+                        updatedAtMs = nowMs
+                    )
+
+                rootCause is ConnectException ||
+                    rootCause is NoRouteToHostException ||
+                    rootCause is SocketException ||
+                    rootCause is SSLException ->
+                    AiNetworkDiagnostic(
+                        status = AiNetworkStatus.DNS_OR_SOCKET_ERROR,
+                        httpCode = null,
+                        summaryEs = "Error de conexión/TLS en red móvil (${rootCause.javaClass.simpleName})",
+                        detailMessage = msg.take(180).ifBlank { "Interrupción temporal de red celular." },
+                        updatedAtMs = nowMs
+                    )
+
+                AUTH_HTTP_STATUS_REGEX.containsMatchIn(lower) -> {
+                    val code = AUTH_HTTP_STATUS_REGEX.find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    AiNetworkDiagnostic(
+                        status = AiNetworkStatus.AUTH_ERROR,
+                        httpCode = code,
+                        summaryEs = "HTTP ${code ?: 403} · Autorización API rechazada",
+                        detailMessage = msg.take(180),
+                        updatedAtMs = nowMs
+                    )
+                }
+
+                QUOTA_HTTP_STATUS_REGEX.containsMatchIn(lower) ->
+                    AiNetworkDiagnostic(
+                        status = AiNetworkStatus.QUOTA_OR_RATE_LIMIT,
+                        httpCode = 429,
+                        summaryEs = "HTTP 429 · Límite de cuota Gemini",
+                        detailMessage = msg.take(180),
+                        updatedAtMs = nowMs
+                    )
+
+                else -> {
+                    val extractedCode = GENERIC_HTTP_STATUS_REGEX.find(msg)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    AiNetworkDiagnostic(
+                        status = AiNetworkStatus.API_ERROR,
+                        httpCode = extractedCode,
+                        summaryEs = if (extractedCode != null) {
+                            "HTTP $extractedCode · Error en consulta IA Online"
+                        } else {
+                            "Error de API/Red (${rootCause.javaClass.simpleName})"
+                        },
+                        detailMessage = msg.take(180).ifBlank { "Sin respuesta del backend IA." },
+                        updatedAtMs = nowMs
+                    )
+                }
+            }
+        }
     }
 }

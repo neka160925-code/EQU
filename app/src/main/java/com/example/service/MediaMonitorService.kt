@@ -93,6 +93,10 @@ data class LiveEngineState(
     val analyzingTrackTitle: String = "",
     val aiErrorMessage: String? = null,
     val isOnline: Boolean = false,
+    val networkTransportLabel: String = "Comprobando red...",
+    val networkValidationNote: String = "Esperando lectura de red",
+    val lastNetworkDiagnostic: AiNetworkDiagnostic = AiNetworkDiagnostic(),
+    val isRetryingConnection: Boolean = false,
     val isNotificationAccessGranted: Boolean = false,
     val isServiceRunning: Boolean = false,
     val detectedSystemAudioEffects: List<String> = emptyList(),
@@ -165,6 +169,8 @@ object BassAiEngineHub {
     lateinit var callModeMonitor: CallVoiceModeMonitor
         private set
     lateinit var batterySaverMonitor: BatterySaverMonitor
+        private set
+    lateinit var networkMonitor: NetworkConnectivityMonitor
         private set
     lateinit var decisionEngine: HybridDecisionEngine
         private set
@@ -284,10 +290,12 @@ object BassAiEngineHub {
             loudnessMonitor = VolumeLoudnessMonitor(appContext)
             callModeMonitor = CallVoiceModeMonitor(appContext)
             batterySaverMonitor = BatterySaverMonitor(appContext)
+            networkMonitor = NetworkConnectivityMonitor(appContext)
             decisionEngine = HybridDecisionEngine(
                 context = appContext,
                 repository = repository,
-                geminiClassifier = GeminiTrackClassifier()
+                geminiClassifier = GeminiTrackClassifier(),
+                networkMonitor = networkMonitor
             )
             registerProcessAudioReceiver()
             registerAudioPlaybackCallback()
@@ -337,6 +345,7 @@ object BassAiEngineHub {
             loudnessMonitor.start()
             callModeMonitor.start()
             batterySaverMonitor.start()
+            networkMonitor.start()
 
             val initialSettings = preferencesRepository.settingsFlow.first()
             latestSettings = initialSettings
@@ -390,6 +399,7 @@ object BassAiEngineHub {
                     analyzedAtMs = song.updatedAt
                 )
             }
+            val initialNetSnap = networkMonitor.refreshNow()
             _liveState.value = _liveState.value.copy(
                 activeProfileLabel = initialLabel,
                 currentUserBandsDb = initialBands,
@@ -399,7 +409,10 @@ object BassAiEngineHub {
                 } else {
                     _liveState.value.decisionSource
                 },
-                isOnline = decisionEngine.isInternetAvailable(),
+                isOnline = initialNetSnap.isOnline,
+                networkTransportLabel = initialNetSnap.transport.labelEs,
+                networkValidationNote = initialNetSnap.statusDetailEs,
+                lastNetworkDiagnostic = buildIdleDiagnosticForNetwork(initialNetSnap, initialSettings.strictOfflineMode),
                 isNotificationAccessGranted = hasNotifAccess,
                 detectedSystemAudioEffects = duplicateEffects,
                 recentHybridAnalyses = if (_liveState.value.recentHybridAnalyses.isNotEmpty()) {
@@ -418,6 +431,13 @@ object BassAiEngineHub {
             recomputeHardwareAndDsp(smooth = false)
         }
 
+        // Reactive OS network observer: tracks Wi-Fi <-> 4G/VoLTE transitions in real time
+        scope.launch {
+            networkMonitor.connectivityState.collect { netSnap ->
+                applyNetworkSnapshotToState(netSnap)
+            }
+        }
+
         scope.launch {
             preferencesRepository.settingsFlow.collect { settings ->
                 val prev = latestSettings
@@ -426,6 +446,12 @@ object BassAiEngineHub {
                 liveStereoWidthOverridePercent = null
                 if (prev.selectedHardwareProfileId != settings.selectedHardwareProfileId) {
                     liveBalanceOverrideDb = null
+                }
+                if (prev.strictOfflineMode != settings.strictOfflineMode) {
+                    applyNetworkSnapshotToState(
+                        netSnap = networkMonitor.refreshNow(),
+                        forceClearError = !settings.strictOfflineMode
+                    )
                 }
                 liveSpotifyGainOverrideDb = null
                 liveYoutubeGainOverrideDb = null
@@ -622,9 +648,12 @@ object BassAiEngineHub {
                 } else {
                     SystemAudioEffectDetector.detectPotentialDuplicateEffects()
                 }
+                val netSnap = networkMonitor.refreshNow()
                 _liveState.value = _liveState.value.copy(
                     connectedDevice = device,
-                    isOnline = decisionEngine.isInternetAvailable(),
+                    isOnline = netSnap.isOnline,
+                    networkTransportLabel = netSnap.transport.labelEs,
+                    networkValidationNote = netSnap.statusDetailEs,
                     detectedSystemAudioEffects = duplicateEffects,
                     lastRestoredBtVolumeNote = if (!device.isBluetooth) null else _liveState.value.lastRestoredBtVolumeNote
                 )
@@ -771,13 +800,195 @@ object BassAiEngineHub {
     fun refreshListenerStatus(context: Context) {
         ensureInitialized(context)
         val granted = MediaMonitorService.isNotificationListenerEnabled(appContext)
+        val netSnap = networkMonitor.refreshNow()
         _liveState.value = _liveState.value.copy(
-            isNotificationAccessGranted = granted,
-            isOnline = decisionEngine.isInternetAvailable()
+            isNotificationAccessGranted = granted
         )
+        applyNetworkSnapshotToState(netSnap)
         if (granted) {
             MediaMonitorService.requestRebindIfGranted(appContext)
         }
+    }
+
+    /**
+     * Called on Lifecycle.Event.ON_RESUME to re-evaluate real connectivity (e.g. Wi-Fi -> 4G/VoLTE)
+     * without interrupting active audio or DynamicsProcessing DSP.
+     */
+    fun onAppResumed() {
+        if (!initialized) return
+        val netSnap = networkMonitor.refreshNow()
+        applyNetworkSnapshotToState(netSnap)
+    }
+
+    /**
+     * Manual "Reintentar conexión": clears forced-offline/cooldown state, re-queries live network
+     * transport (Wi-Fi / 4G / 5G), and re-analyzes the active track online if applicable—all
+     * without touching or interrupting DSP playback.
+     */
+    fun retryOnlineConnection(): String {
+        if (!initialized) return "Inicializando motor..."
+        decisionEngine.resetRetryCooldowns()
+        val netSnap = networkMonitor.refreshNow()
+        val settings = latestSettings
+
+        if (settings.strictOfflineMode) {
+            applyNetworkSnapshotToState(netSnap, forceClearError = true)
+            return "Modo Offline Estricto está activado. Desactívalo para usar IA Online."
+        }
+
+        if (!netSnap.isOnline) {
+            val noNetDiag = AiNetworkDiagnostic(
+                status = AiNetworkStatus.NO_INTERNET,
+                summaryEs = "Sin internet (${netSnap.statusDetailEs})",
+                detailMessage = "Verifica tus datos móviles o Wi-Fi y vuelve a pulsar Reintentar.",
+                updatedAtMs = System.currentTimeMillis()
+            )
+            _liveState.value = _liveState.value.copy(
+                isOnline = false,
+                networkTransportLabel = netSnap.transport.labelEs,
+                networkValidationNote = netSnap.statusDetailEs,
+                lastNetworkDiagnostic = noNetDiag,
+                aiErrorMessage = null,
+                isRetryingConnection = false
+            )
+            return "Sin conexión detectada (${netSnap.statusDetailEs})"
+        }
+
+        if (!decisionEngine.isAiBackendReady()) {
+            val notConfiguredDiag = AiNetworkDiagnostic(
+                status = AiNetworkStatus.BACKEND_NOT_CONFIGURED,
+                summaryEs = "Red activa (${netSnap.transport.labelEs}), pero falta clave GEMINI_API_KEY / Firebase AI",
+                detailMessage = "Agrega GEMINI_API_KEY en Secrets para habilitar IA Online.",
+                updatedAtMs = System.currentTimeMillis()
+            )
+            _liveState.value = _liveState.value.copy(
+                isOnline = true,
+                networkTransportLabel = netSnap.transport.labelEs,
+                networkValidationNote = netSnap.statusDetailEs,
+                lastNetworkDiagnostic = notConfiguredDiag,
+                aiErrorMessage = notConfiguredDiag.summaryEs,
+                isRetryingConnection = false
+            )
+            return notConfiguredDiag.summaryEs
+        }
+
+        val readyDiag = AiNetworkDiagnostic(
+            status = AiNetworkStatus.ONLINE_OK,
+            summaryEs = "Conectado por ${netSnap.transport.labelEs} · IA Online lista",
+            detailMessage = netSnap.statusDetailEs,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        _liveState.value = _liveState.value.copy(
+            isOnline = true,
+            networkTransportLabel = netSnap.transport.labelEs,
+            networkValidationNote = netSnap.statusDetailEs,
+            lastNetworkDiagnostic = readyDiag,
+            aiErrorMessage = null,
+            isRetryingConnection = false
+        )
+
+        val currentTrack = lastTrackContext
+        val currentTitle = currentTrack?.title?.ifBlank { _liveState.value.currentTrackTitle }
+            ?: _liveState.value.currentTrackTitle
+        val currentArtist = currentTrack?.artist?.ifBlank { _liveState.value.currentTrackArtist }
+            ?: _liveState.value.currentTrackArtist
+
+        // If a track is active and user is in Auto Híbrido (not pinned to manual preset), re-query online immediately
+        val canReanalyzeActiveTrack = currentTitle.isNotBlank() &&
+            settings.manualPresetId == null &&
+            !settings.hasManualEqOverride &&
+            !manualEqOverrideLock &&
+            !_liveState.value.isCallVoiceClarityActive
+
+        if (canReanalyzeActiveTrack) {
+            analyzeAndApplyTrack(
+                title = currentTitle,
+                artist = currentArtist,
+                sourceAppName = _liveState.value.detectedAppLabel.takeIf { it.isNotBlank() },
+                detectedPackage = currentTrack?.packageName ?: _liveState.value.detectedAppPackage,
+                album = currentTrack?.album.orEmpty(),
+                genre = currentTrack?.genre.orEmpty(),
+                durationMs = currentTrack?.durationMs ?: 0L,
+                bypassRoomCache = true
+            )
+            return "Conectado (${netSnap.transport.labelEs}) · Reintentando IA Online para '$currentTitle'..."
+        }
+
+        return "Conectado (${netSnap.transport.labelEs}) · IA Online lista para la próxima canción"
+    }
+
+    private fun buildIdleDiagnosticForNetwork(
+        netSnap: NetworkConnectivitySnapshot,
+        strictOfflineMode: Boolean
+    ): AiNetworkDiagnostic {
+        val nowMs = System.currentTimeMillis()
+        return when {
+            strictOfflineMode -> AiNetworkDiagnostic(
+                status = AiNetworkStatus.STRICT_OFFLINE,
+                summaryEs = "Modo Offline Estricto activado",
+                detailMessage = "Operando 100% local sin usar datos móviles.",
+                updatedAtMs = nowMs
+            )
+            netSnap.isOnline -> AiNetworkDiagnostic(
+                status = AiNetworkStatus.IDLE,
+                summaryEs = "Conectado (${netSnap.transport.labelEs}) · IA Online lista",
+                detailMessage = netSnap.statusDetailEs,
+                updatedAtMs = nowMs
+            )
+            else -> AiNetworkDiagnostic(
+                status = AiNetworkStatus.NO_INTERNET,
+                summaryEs = "Sin conexión (${netSnap.statusDetailEs})",
+                detailMessage = "Usando caché local y perfiles acústicos offline.",
+                updatedAtMs = nowMs
+            )
+        }
+    }
+
+    private fun applyNetworkSnapshotToState(
+        netSnap: NetworkConnectivitySnapshot,
+        forceClearError: Boolean = false
+    ) {
+        val current = _liveState.value
+        val strictOffline = latestSettings.strictOfflineMode
+        val prevDiag = current.lastNetworkDiagnostic
+
+        // When connectivity returns (e.g. Wi-Fi -> 4G/VoLTE handoff completes), clear stale offline/network errors
+        // so the app never stays trapped in "Caché Offline".
+        val shouldRecoverDiagnostic = forceClearError ||
+            (netSnap.isOnline && (
+                prevDiag.status == AiNetworkStatus.NO_INTERNET ||
+                    prevDiag.status == AiNetworkStatus.DNS_OR_SOCKET_ERROR ||
+                    prevDiag.status == AiNetworkStatus.TIMEOUT ||
+                    prevDiag.status == AiNetworkStatus.IDLE
+                )) ||
+            (!netSnap.isOnline && !strictOffline && prevDiag.status == AiNetworkStatus.IDLE)
+
+        val nextDiag = if (shouldRecoverDiagnostic) {
+            buildIdleDiagnosticForNetwork(netSnap, strictOffline)
+        } else if (strictOffline) {
+            buildIdleDiagnosticForNetwork(netSnap, true)
+        } else {
+            prevDiag
+        }
+
+        val nextError = if (forceClearError || (netSnap.isOnline && (
+                prevDiag.status == AiNetworkStatus.NO_INTERNET ||
+                    prevDiag.status == AiNetworkStatus.DNS_OR_SOCKET_ERROR ||
+                    prevDiag.status == AiNetworkStatus.TIMEOUT
+                ))
+        ) {
+            null
+        } else {
+            current.aiErrorMessage
+        }
+
+        _liveState.value = current.copy(
+            isOnline = netSnap.isOnline,
+            networkTransportLabel = netSnap.transport.labelEs,
+            networkValidationNote = netSnap.statusDetailEs,
+            lastNetworkDiagnostic = nextDiag,
+            aiErrorMessage = nextError
+        )
     }
 
     fun onServiceStateChanged(running: Boolean) {
@@ -974,7 +1185,8 @@ object BassAiEngineHub {
         albumArt: Bitmap? = null,
         album: String = "",
         genre: String = "",
-        durationMs: Long = 0L
+        durationMs: Long = 0L,
+        bypassRoomCache: Boolean = false
     ) {
         val cleanTitle = title.trim()
         val cleanArtist = artist.trim()
@@ -1002,7 +1214,8 @@ object BassAiEngineHub {
         trackAnalysisJob?.cancel()
         trackAnalysisJob = scope.launch {
             try {
-                val online = decisionEngine.isInternetAvailable()
+                val netSnap = networkMonitor.refreshNow()
+                val online = netSnap.isOnline
                 val settings = preferencesRepository.settingsFlow.first()
 
                 // Si el usuario fijó un Preset Manual o ajustó manualmente Sub-Bass/Punch/Bandas,
@@ -1016,7 +1229,9 @@ object BassAiEngineHub {
                         detectedAppLabel = sourceAppName ?: _liveState.value.detectedAppLabel,
                         isAnalyzingAi = false,
                         analyzingTrackTitle = "",
-                        isOnline = online
+                        isOnline = online,
+                        networkTransportLabel = netSnap.transport.labelEs,
+                        networkValidationNote = netSnap.statusDetailEs
                     )
                     return@launch
                 }
@@ -1030,7 +1245,9 @@ object BassAiEngineHub {
                     isAnalyzingAi = true,
                     analyzingTrackTitle = cleanTitle,
                     aiErrorMessage = null,
-                    isOnline = online
+                    isOnline = online,
+                    networkTransportLabel = netSnap.transport.labelEs,
+                    networkValidationNote = netSnap.statusDetailEs
                 )
 
                 // Automatic Clear Voice Mode: detect podcasts / spoken videos via MediaSession metadata
@@ -1067,6 +1284,7 @@ object BassAiEngineHub {
                     settings = effectiveSettingsForAnalysis,
                     outputDeviceName = liveSnapshot.connectedDevice.deviceName,
                     outputProfileName = activeHwProfile?.name.orEmpty(),
+                    bypassRoomCache = bypassRoomCache,
                     onInstantPreview = { preview ->
                         currentCoroutineContext().ensureActive()
                         val voiceActive = settings.autoVoiceClearModeEnabled && preview.category == EqCategory.VOCAL_CLEAR
@@ -1105,6 +1323,7 @@ object BassAiEngineHub {
                     reasonEs = decision.reasonEs
                 )
                 val updatedRecent = mergeRecentHybridAnalyses(_liveState.value.recentHybridAnalyses, recentEntry)
+                val postNetSnap = networkMonitor.refreshNow()
 
                 _liveState.value = _liveState.value.copy(
                     decisionSource = decision.source,
@@ -1123,7 +1342,10 @@ object BassAiEngineHub {
                     isAnalyzingAi = false,
                     analyzingTrackTitle = "",
                     aiErrorMessage = decision.aiErrorMessage,
-                    isOnline = decisionEngine.isInternetAvailable(),
+                    lastNetworkDiagnostic = decision.diagnostic,
+                    isOnline = postNetSnap.isOnline,
+                    networkTransportLabel = postNetSnap.transport.labelEs,
+                    networkValidationNote = postNetSnap.statusDetailEs,
                     recentHybridAnalyses = updatedRecent
                 )
 
@@ -1135,10 +1357,12 @@ object BassAiEngineHub {
                 throw ce
             } catch (t: Throwable) {
                 Log.e(TAG, "Unexpected error analyzing track '$cleanTitle'", t)
+                val diag = GeminiTrackClassifier.classifyThrowableToDiagnostic(t)
                 _liveState.value = _liveState.value.copy(
                     isAnalyzingAi = false,
                     analyzingTrackTitle = "",
-                    aiErrorMessage = t.localizedMessage ?: "Error al analizar la canción."
+                    aiErrorMessage = diag.summaryEs,
+                    lastNetworkDiagnostic = diag
                 )
             }
         }
@@ -1715,11 +1939,12 @@ object BassAiEngineHub {
         } else {
             SystemAudioEffectDetector.detectPotentialDuplicateEffects()
         }
+        val netSnap = networkMonitor.refreshNow()
         _liveState.value = _liveState.value.copy(
-            isOnline = decisionEngine.isInternetAvailable(),
             isNotificationAccessGranted = MediaMonitorService.isNotificationListenerEnabled(appContext),
             detectedSystemAudioEffects = duplicateEffects
         )
+        applyNetworkSnapshotToState(netSnap)
     }
 
     private fun refreshSessionAttachment() {

@@ -113,6 +113,7 @@ fun MainScreen(
                 Lifecycle.Event.ON_RESUME -> {
                     permissionsStatus = readRuntimePermissionsStatus(context)
                     viewModel.onAudioPermissionChanged()
+                    viewModel.onAppResumed()
                     viewModel.setVisualizerUiActive(true)
                 }
                 Lifecycle.Event.ON_STOP -> {
@@ -362,6 +363,7 @@ fun MainScreen(
                                 onAnalyzeTrack = { title, artist ->
                                     viewModel.analyzeTrack(title = title, artist = artist)
                                 },
+                                onRetryConnection = viewModel::retryOnlineConnection,
                                 onDismissAiError = viewModel::clearAiError,
                                 onOpenNotificationSettings = {
                                     MediaMonitorService.openNotificationListenerSettings(context)
@@ -412,6 +414,7 @@ fun MainScreen(
                                 updateState = updateState,
                                 hasAudioVisualizerPermission = permissionsStatus.recordAudioGranted,
                                 onToggleStrictOffline = viewModel::toggleStrictOfflineMode,
+                                onRetryConnection = viewModel::retryOnlineConnection,
                                 onToggleGlobalFallback = viewModel::toggleGlobalFallbackMode,
                                 onToggleMbc = viewModel::toggleMbc,
                                 onToggleLimiter = viewModel::toggleLimiter,

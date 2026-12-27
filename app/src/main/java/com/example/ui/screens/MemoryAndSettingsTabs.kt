@@ -29,10 +29,14 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SignalCellularAlt
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -72,6 +76,7 @@ import com.example.data.local.SongClassificationEntity
 import com.example.data.local.UserSettings
 import com.example.data.model.DecisionSource
 import com.example.data.model.EqCategory
+import com.example.service.AiNetworkStatus
 import com.example.ui.BassAiUiState
 import com.example.updater.AppUpdateState
 import com.example.updater.ReleaseInfo
@@ -378,6 +383,7 @@ fun SettingsTabContent(
     updateState: AppUpdateState,
     hasAudioVisualizerPermission: Boolean,
     onToggleStrictOffline: (Boolean) -> Unit,
+    onRetryConnection: () -> Unit,
     onToggleGlobalFallback: (Boolean) -> Unit,
     onToggleMbc: (Boolean) -> Unit,
     onToggleLimiter: (Boolean) -> Unit,
@@ -445,6 +451,114 @@ fun SettingsTabContent(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // Connectivity & Online AI Diagnostics Card (4G/VoLTE + Wi-Fi live status + Retry)
+        item(key = "settings_network_diagnostics", contentType = "settings_card") {
+            val live = uiState.liveState
+            val diag = live.lastNetworkDiagnostic
+            val strictOffline = uiState.settings.strictOfflineMode
+            val isApiError = !strictOffline && diag.isFailure && diag.status != AiNetworkStatus.NO_INTERNET
+            val statusColor = when {
+                strictOffline -> MaterialTheme.colorScheme.tertiary
+                isApiError -> MaterialTheme.colorScheme.error
+                live.isOnline -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.error
+            }
+            SettingsCardContainer(title = "Conectividad y Diagnóstico IA Online") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = when {
+                            isApiError -> Icons.Rounded.WarningAmber
+                            live.isOnline -> Icons.Rounded.SignalCellularAlt
+                            else -> Icons.Rounded.WifiOff
+                        },
+                        contentDescription = null,
+                        tint = statusColor,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = if (live.isOnline) {
+                                "Red activa · ${live.networkTransportLabel}"
+                            } else {
+                                "Sin conexión · ${live.networkTransportLabel}"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = statusColor,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = live.networkValidationNote,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(
+                            1.dp,
+                            statusColor.copy(alpha = 0.35f),
+                            RoundedCornerShape(10.dp)
+                        )
+                        .testTag("settings_network_diagnostic_box")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        val codeTag = diag.httpCode?.let { " (HTTP $it)" }.orEmpty()
+                        Text(
+                            text = "Último estado IA/API: ${diag.status.shortLabelEs}$codeTag",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = statusColor
+                        )
+                        Text(
+                            text = diag.summaryEs,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (!diag.detailMessage.isNullOrBlank() && diag.detailMessage != diag.summaryEs) {
+                            Text(
+                                text = diag.detailMessage,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                FilledTonalButton(
+                    onClick = onRetryConnection,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_retry_connection_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Reintentar conexión")
+                }
+            }
+        }
+
         // DSP Engine Options
         item(key = "settings_dsp_engine", contentType = "settings_card") {
             SettingsCardContainer(title = "Motor DSP y Sesión de Audio") {

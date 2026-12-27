@@ -1,8 +1,6 @@
 package com.example.service
 
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.util.Log
 import com.example.ai.GeminiFreeTierQuotaOrNotFoundException
 import com.example.ai.GeminiTrackClassifier
@@ -14,7 +12,6 @@ import com.example.data.model.normalizeSongKey
 import com.example.data.model.parseBandsCsv
 import com.example.data.repository.BassAiRepository
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlin.math.abs
 
 private const val TAG = "HybridDecisionEngine"
@@ -29,7 +26,8 @@ data class HybridDecisionResult(
     val source: DecisionSource,
     val appliedLabel: String,
     val reasonEs: String,
-    val aiErrorMessage: String? = null
+    val aiErrorMessage: String? = null,
+    val diagnostic: AiNetworkDiagnostic = AiNetworkDiagnostic()
 )
 
 private data class AcousticStyleMatch(
@@ -43,14 +41,25 @@ private data class AcousticStyleMatch(
 class HybridDecisionEngine(
     private val context: Context,
     private val repository: BassAiRepository,
-    private val geminiClassifier: GeminiTrackClassifier
+    private val geminiClassifier: GeminiTrackClassifier,
+    private val networkMonitor: NetworkConnectivityMonitor = NetworkConnectivityMonitor(context)
 ) {
+    fun resetRetryCooldowns() {
+        geminiClassifier.resetRetryCooldowns()
+    }
+
+    fun isAiBackendReady(): Boolean = geminiClassifier.isBackendReady(context)
+
+    fun refreshConnectivity(): NetworkConnectivitySnapshot = networkMonitor.refreshNow()
+
+    fun currentConnectivity(): NetworkConnectivitySnapshot = networkMonitor.connectivityState.value
+
     /**
      * Motor Híbrido Real de 3 pasos (respetando Preset Manual si el usuario fijó uno):
      * 0. Preset Manual fijo (si manualPresetId != null)
      * 1. Instantáneo (Room): aplica curva guardada de la canción (o vista previa del artista si la canción es nueva)
      * 2. Online (Gemini JSON): genera curva personalizada de 10 bandas según título, artista y salida conectada -> guarda en Room
-     * 3. Offline Inteligente: analiza estilo musical (Electrónica/Urbano/Rock/Pop/Acústico) con curva acústica diferenciada
+     * 3. Offline Inteligente / Fallback IA: separa "Sin internet" de "Fallo de API" sin bloquear el modo en línea
      */
     suspend fun resolveTrackProfile(
         title: String,
@@ -58,6 +67,7 @@ class HybridDecisionEngine(
         settings: UserSettings,
         outputDeviceName: String = "",
         outputProfileName: String = "",
+        bypassRoomCache: Boolean = false,
         onInstantPreview: (suspend (HybridDecisionResult) -> Unit)? = null
     ): HybridDecisionResult {
         // Level 0: Fixed Manual Preset
@@ -80,8 +90,8 @@ class HybridDecisionEngine(
             }
         }
 
-        // Paso 1 (Instantáneo): Curva exacta de canción guardada en Room
-        val cachedSong = repository.findSong(artist, title)
+        // Paso 1 (Instantáneo): Curva exacta de canción guardada en Room (omitible al reintentar conexión manualmente)
+        val cachedSong = if (bypassRoomCache) null else repository.findSong(artist, title)
         if (cachedSong != null) {
             val category = EqCategory.fromNameOrDefault(cachedSong.category)
             val bands = if (cachedSong.bandsCsv.isNotBlank()) {
@@ -91,6 +101,7 @@ class HybridDecisionEngine(
             }
             val subBass = if (cachedSong.bandsCsv.isNotBlank()) cachedSong.subBassDb else bands.getOrElse(0) { 0f }
             val punch = if (cachedSong.bandsCsv.isNotBlank()) cachedSong.punchDb else bands.getOrElse(2) { 0f }
+            val netSnap = networkMonitor.refreshNow()
             return HybridDecisionResult(
                 category = category,
                 bandsDb = bands,
@@ -100,7 +111,24 @@ class HybridDecisionEngine(
                 mbcRecommended = category != EqCategory.VOCAL_CLEAR,
                 source = DecisionSource.ROOM_SONG_CACHE,
                 appliedLabel = category.displayName,
-                reasonEs = "Cargado al instante desde Room: ${cachedSong.reason}"
+                reasonEs = "Cargado al instante desde Room: ${cachedSong.reason}",
+                diagnostic = AiNetworkDiagnostic(
+                    status = if (settings.strictOfflineMode) {
+                        AiNetworkStatus.STRICT_OFFLINE
+                    } else if (netSnap.isOnline) {
+                        AiNetworkStatus.ONLINE_OK
+                    } else {
+                        AiNetworkStatus.NO_INTERNET
+                    },
+                    summaryEs = if (netSnap.isOnline && !settings.strictOfflineMode) {
+                        "Caché local usada · ${netSnap.transport.labelEs} disponible para pistas nuevas"
+                    } else if (settings.strictOfflineMode) {
+                        "Modo Offline Estricto activo"
+                    } else {
+                        netSnap.statusDetailEs
+                    },
+                    updatedAtMs = System.currentTimeMillis()
+                )
             )
         }
 
@@ -132,9 +160,11 @@ class HybridDecisionEngine(
             )
         }
 
-        // Paso 2 (Online con Gemini): Curva personalizada de 10 bandas + SubBass + Punch para esta canción y dispositivo
-        val hasInternet = isInternetAvailable()
+        // Paso 2 (Online con Gemini): Siempre re-verifica conectividad real (incluyendo datos móviles 4G/VoLTE)
+        val netSnap = networkMonitor.refreshNow()
+        val hasInternet = netSnap.isOnline
         val aiReady = geminiClassifier.isBackendReady(context)
+
         if (!settings.strictOfflineMode && hasInternet && aiReady) {
             try {
                 val aiResult = geminiClassifier.classifyTrack(
@@ -164,66 +194,106 @@ class HybridDecisionEngine(
                     mbcRecommended = aiResult.category != EqCategory.VOCAL_CLEAR,
                     source = DecisionSource.AI_ONLINE,
                     appliedLabel = "${aiResult.category.displayName} · IA",
-                    reasonEs = "${aiResult.reasonEs} (${aiResult.modelUsed}, guardado en caché)."
+                    reasonEs = "${aiResult.reasonEs} (${aiResult.modelUsed}, guardado en caché).",
+                    diagnostic = AiNetworkDiagnostic(
+                        status = AiNetworkStatus.ONLINE_OK,
+                        httpCode = 200,
+                        summaryEs = "IA Online activa (${aiResult.modelUsed} · ${netSnap.transport.labelEs})",
+                        detailMessage = null,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
                 )
-            } catch (e: GeminiFreeTierQuotaOrNotFoundException) {
-                Log.w(TAG, "Gemini free-tier status ${e.statusCode}; switching immediately to offline acoustic profile", e)
-                val statusNote = when (e.statusCode) {
-                    429 -> "Límite de cuota gratuita Gemini (429); se aplicó perfil acústico offline."
-                    404 -> "Modelo Gemini no disponible (404); se aplicó perfil acústico offline."
-                    else -> "Gemini no disponible (${e.statusCode}); se aplicó perfil acústico offline."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val diag = GeminiTrackClassifier.classifyThrowableToDiagnostic(t)
+                if (t is GeminiFreeTierQuotaOrNotFoundException) {
+                    Log.w(TAG, "Gemini free-tier status ${t.statusCode}; fallback to local acoustic profile without blocking online mode", t)
+                } else {
+                    Log.e(TAG, "AI online request failed (${diag.status}, http=${diag.httpCode}); fallback to local acoustic profile", t)
+                }
+                val visibleBanner = buildString {
+                    append(diag.summaryEs)
+                    if (!diag.detailMessage.isNullOrBlank() && diag.detailMessage != diag.summaryEs) {
+                        append(" · ").append(diag.detailMessage.take(110))
+                    }
+                    append(" (Audio/DSP sin cortes; puedes reintentar conexión).")
                 }
                 return buildSmartOfflineDecision(
                     title = title,
                     artist = artist,
                     cachedArtist = cachedArtist,
-                    prefixNote = "",
-                    aiError = statusNote
-                )
-            } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "AI classification timed out", e)
-                return buildSmartOfflineDecision(
-                    title = title,
-                    artist = artist,
-                    cachedArtist = cachedArtist,
-                    prefixNote = "",
-                    aiError = "Gemini excedió el tiempo de espera; se aplicó perfil acústico offline."
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                Log.e(TAG, "AI classification failed", t)
-                return buildSmartOfflineDecision(
-                    title = title,
-                    artist = artist,
-                    cachedArtist = cachedArtist,
-                    prefixNote = "",
-                    aiError = "IA no disponible (${t.localizedMessage ?: "sin respuesta"}). Se aplicó perfil acústico offline."
+                    prefixNote = "Fallback IA (${diag.status.shortLabelEs}) · ",
+                    aiError = visibleBanner,
+                    diagnostic = diag,
+                    isApiFailureFallback = true
                 )
             }
         }
 
-        // Paso 3 (Respaldo Acústico Offline Inteligente)
-        val offlineNote = when {
-            settings.strictOfflineMode -> "Modo Offline · "
-            !hasInternet -> "Sin internet · "
-            else -> "Offline inteligente · "
+        // Paso 3 (Respaldo Acústico Offline Inteligente): separa explícitamente motivo offline vs API sin configurar
+        val nowMs = System.currentTimeMillis()
+        val (offlineNote, diag, isApiFailure, errorBanner) = when {
+            settings.strictOfflineMode -> QuadOfflineMeta(
+                prefixNote = "Modo Offline Estricto · ",
+                diagnostic = AiNetworkDiagnostic(
+                    status = AiNetworkStatus.STRICT_OFFLINE,
+                    summaryEs = "Modo Offline Estricto activado por el usuario",
+                    detailMessage = "Desactívalo para consultar IA Online en pistas nuevas.",
+                    updatedAtMs = nowMs
+                ),
+                isApiFailure = false,
+                errorBanner = null
+            )
+            !hasInternet -> QuadOfflineMeta(
+                prefixNote = "Sin internet · ",
+                diagnostic = AiNetworkDiagnostic(
+                    status = AiNetworkStatus.NO_INTERNET,
+                    summaryEs = "Sin conexión a internet (${netSnap.statusDetailEs})",
+                    detailMessage = "Se aplicó perfil acústico local. Al volver la red o pulsar Reintentar volverá a IA Online.",
+                    updatedAtMs = nowMs
+                ),
+                isApiFailure = false,
+                errorBanner = null
+            )
+            else -> QuadOfflineMeta(
+                prefixNote = "IA sin configurar · ",
+                diagnostic = AiNetworkDiagnostic(
+                    status = AiNetworkStatus.BACKEND_NOT_CONFIGURED,
+                    summaryEs = "Hay internet (${netSnap.transport.labelEs}), pero falta clave GEMINI_API_KEY / Firebase AI",
+                    detailMessage = "Configura GEMINI_API_KEY en Secrets para habilitar IA Online.",
+                    updatedAtMs = nowMs
+                ),
+                isApiFailure = true,
+                errorBanner = "Hay internet (${netSnap.transport.labelEs}), pero el backend Gemini no tiene clave configurada. Se aplicó perfil acústico local."
+            )
         }
         return buildSmartOfflineDecision(
             title = title,
             artist = artist,
             cachedArtist = cachedArtist,
             prefixNote = offlineNote,
-            aiError = null
+            aiError = errorBanner,
+            diagnostic = diag,
+            isApiFailureFallback = isApiFailure
         )
     }
+
+    private data class QuadOfflineMeta(
+        val prefixNote: String,
+        val diagnostic: AiNetworkDiagnostic,
+        val isApiFailure: Boolean,
+        val errorBanner: String?
+    )
 
     private fun buildSmartOfflineDecision(
         title: String,
         artist: String,
         cachedArtist: ArtistProfileEntity?,
         prefixNote: String,
-        aiError: String?
+        aiError: String?,
+        diagnostic: AiNetworkDiagnostic,
+        isApiFailureFallback: Boolean
     ): HybridDecisionResult {
         val styleMatch = analyzeAcousticStyleOffline(title, artist)
 
@@ -243,10 +313,11 @@ class HybridDecisionEngine(
                 punchDb = adaptedBands[2],
                 preAmpOffsetDb = 0f,
                 mbcRecommended = artistCategory != EqCategory.VOCAL_CLEAR,
-                source = DecisionSource.ROOM_ARTIST_CACHE,
+                source = if (isApiFailureFallback) DecisionSource.AI_FALLBACK_OFFLINE else DecisionSource.ROOM_ARTIST_CACHE,
                 appliedLabel = artistCategory.displayName,
                 reasonEs = "${prefixNote}Firma acústica de ${cachedArtist.displayName} adaptada a '$title'.",
-                aiErrorMessage = aiError
+                aiErrorMessage = aiError,
+                diagnostic = diagnostic
             )
         }
 
@@ -257,10 +328,11 @@ class HybridDecisionEngine(
             punchDb = styleMatch.bandsDb[2],
             preAmpOffsetDb = 0f,
             mbcRecommended = styleMatch.category != EqCategory.VOCAL_CLEAR,
-            source = DecisionSource.KEYWORD_OFFLINE,
+            source = if (isApiFailureFallback) DecisionSource.AI_FALLBACK_OFFLINE else DecisionSource.KEYWORD_OFFLINE,
             appliedLabel = styleMatch.styleNameEs,
             reasonEs = "$prefixNote${styleMatch.reasonEs}",
-            aiErrorMessage = aiError
+            aiErrorMessage = aiError,
+            diagnostic = diagnostic
         )
     }
 
@@ -421,16 +493,5 @@ class HybridDecisionEngine(
         return archetypes[keyHash % archetypes.size]
     }
 
-    fun isInternetAvailable(): Boolean {
-        return try {
-            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
-            val network = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(network) ?: return false
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        } catch (t: Throwable) {
-            Log.w(TAG, "Connectivity check failed; defaulting to offline", t)
-            false
-        }
-    }
+    fun isInternetAvailable(): Boolean = networkMonitor.refreshNow().isOnline
 }
