@@ -64,7 +64,9 @@ data class DspTargetProfile(
     val loudnessBoost31HzDb: Float = 0f,
     val loudnessBoost62HzDb: Float = 0f,
     val volumePercent: Int = 50,
-    val balanceDb: Float = 0f // -3.0 dB (Left) .. +3.0 dB (Right) in 0.2 dB steps
+    val balanceDb: Float = 0f, // -3.0 dB (Left) .. +3.0 dB (Right) in 0.2 dB steps
+    val preGainTrimDb: Float = 0f, // Configurable negative headroom trim (-6.0 dB .. 0.0 dB) before limiter
+    val autoHeadroomTrimEnabled: Boolean = true
 )
 
 data class DspTelemetry(
@@ -75,6 +77,8 @@ data class DspTelemetry(
     val isGlobalSession: Boolean = false,
     val appliedBandsDb: List<Float> = List(10) { 0f },
     val inputGainDb: Float = 0f,
+    val preGainTrimDb: Float = 0f,
+    val autoHeadroomTrimEnabled: Boolean = true,
     val balanceDb: Float = 0f,
     val activeAppGainOffsetDb: Float = 0f,
     val smartStereoActive: Boolean = false,
@@ -83,9 +87,11 @@ data class DspTelemetry(
     val mbcLowBandActive: Boolean = true,
     val mbcLowThresholdDb: Float = -16.0f,
     val mbcLowRatio: Float = 3.2f,
+    val mbcLowPostGainDb: Float = 0f,
     val subsonicFilter25HzActive: Boolean = true,
     val highPassSubsonicActive: Boolean = false,
     val limiterThresholdDb: Float = AudioDspManager.LIMITER_THRESHOLD_DB,
+    val limiterCeilingDb: Float = AudioDspManager.LIMITER_THRESHOLD_DB,
     val limiterRatio: Float = AudioDspManager.LIMITER_RATIO,
     val loudnessBoostDb: Float = 0f,
     val volumePercent: Int = 50,
@@ -301,9 +307,18 @@ class AudioDspManager {
             if (clamped > peakBoost) peakBoost = clamped
         }
 
-        // Proportional dynamic Pre-Amp (-max(0f, maxPositiveGain * 0.65f)) eliminates static -12 dB volume drops
-        val dynamicPreAmp = computeDynamicPreAmpDb(peakBoost)
-        val targetInputGain = (dynamicPreAmp + target.appGainOffsetDb).coerceIn(-12.0f, 4.0f)
+        // Proportional dynamic Pre-Amp + MBC <120 Hz headroom auto-trim + profile preAmpOffsetDb + user preGainTrimDb
+        val mbcActive = target.mbcEnabled && (target.hardwareProfile?.mbcLowFreqActive ?: true)
+        val targetMbcPostGain = computeMbcLowPostGainDb(mbcActive, target.extraBassDb)
+        val clampedPreGainTrim = snapPreGainTrimDb(target.preGainTrimDb)
+        val targetInputGain = computeEffectiveInputGainDb(
+            maxPositiveGainDb = peakBoost,
+            mbcLowPostGainDb = targetMbcPostGain,
+            preAmpOffsetDb = target.preAmpOffsetDb,
+            preGainTrimDb = clampedPreGainTrim,
+            appGainOffsetDb = target.appGainOffsetDb,
+            autoHeadroomTrimEnabled = target.autoHeadroomTrimEnabled
+        )
 
         val snappedBalance = snapBalanceDb(target.balanceDb)
         val (leftInputGain, rightInputGain) = computeChannelInputGains(targetInputGain, snappedBalance)
@@ -312,6 +327,7 @@ class AudioDspManager {
             System.arraycopy(scratchCombinedBands, 0, currentBands, 0, 10)
             currentInputGainDb = targetInputGain
             currentBalanceDb = snappedBalance
+            currentMbcPostGainDb = targetMbcPostGain
 
             val dp = dynamicsProcessing
             if (dp != null) {
@@ -350,13 +366,40 @@ class AudioDspManager {
             isMomentaryBypassed = isMomentaryBypassFlag,
             appliedBandsDb = currentBands.toList(),
             inputGainDb = targetInputGain,
+            preGainTrimDb = clampedPreGainTrim,
+            autoHeadroomTrimEnabled = target.autoHeadroomTrimEnabled,
             balanceDb = snappedBalance,
             activeAppGainOffsetDb = target.appGainOffsetDb,
+            mbcLowBandActive = mbcActive,
+            mbcLowPostGainDb = targetMbcPostGain,
             subsonicFilter25HzActive = target.subsonicFilter25HzEnabled,
+            limiterThresholdDb = LIMITER_THRESHOLD_DB,
+            limiterCeilingDb = LIMITER_THRESHOLD_DB,
+            limiterRatio = LIMITER_RATIO,
             loudnessBoostDb = effectiveLoudnessDisplay,
             volumePercent = target.volumePercent,
             isTransitioning = false
         )
+    }
+
+    /**
+     * Zero-glitch fast path for configurable negative headroom trim ([preGainTrimDb], -6.0..0.0 dB)
+     * before PreEq -> MBC -> Limiter so strong bass boosts never pin the limiter in red.
+     */
+    fun updatePreGainTrimFast(preGainTrimDb: Float, autoHeadroomTrimEnabled: Boolean = lastTarget?.autoHeadroomTrimEnabled ?: true) {
+        val clampedTrim = snapPreGainTrimDb(preGainTrimDb)
+        val updatedTarget = lastTarget?.copy(
+            preGainTrimDb = clampedTrim,
+            autoHeadroomTrimEnabled = autoHeadroomTrimEnabled
+        )
+        if (updatedTarget != null) {
+            updateLiveBandsFast(updatedTarget, intArrayOf())
+        } else {
+            _telemetry.value = _telemetry.value.copy(
+                preGainTrimDb = clampedTrim,
+                autoHeadroomTrimEnabled = autoHeadroomTrimEnabled
+            )
+        }
     }
 
     /**
@@ -504,16 +547,22 @@ class AudioDspManager {
             raw.coerceIn(-12f, 12f)
         }
 
-        // Proportional dynamic Pre-Amp (-max(0f, maxPositiveGain * 0.65f)) eliminates static -12 dB volume drops
+        // Proportional dynamic Pre-Amp + MBC <120 Hz headroom auto-trim + profile preAmpOffsetDb + user preGainTrimDb
         val maxPositiveBandGain = combinedBands.maxOrNull()?.coerceAtLeast(0f) ?: 0f
-        val dynamicPreAmp = computeDynamicPreAmpDb(maxPositiveBandGain)
-        val targetInputGain = (dynamicPreAmp + target.appGainOffsetDb)
-            .coerceIn(-12.0f, 4.0f)
-
         val mbcActive = target.mbcEnabled && (target.hardwareProfile?.mbcLowFreqActive ?: true)
         val mbcThreshold = target.hardwareProfile?.mbcThresholdDb ?: -16.0f
         val mbcRatio = target.hardwareProfile?.mbcRatio ?: 3.2f
-        val targetMbcPostGain = if (mbcActive) (1.2f + target.extraBassDb * 0.25f).coerceIn(0f, 4.0f) else 0f
+        val targetMbcPostGain = computeMbcLowPostGainDb(mbcActive, target.extraBassDb)
+        val clampedPreGainTrim = snapPreGainTrimDb(target.preGainTrimDb)
+        val targetInputGain = computeEffectiveInputGainDb(
+            maxPositiveGainDb = maxPositiveBandGain,
+            mbcLowPostGainDb = targetMbcPostGain,
+            preAmpOffsetDb = target.preAmpOffsetDb,
+            preGainTrimDb = clampedPreGainTrim,
+            appGainOffsetDb = target.appGainOffsetDb,
+            autoHeadroomTrimEnabled = target.autoHeadroomTrimEnabled
+        )
+
         val clampedStereoWidth = target.stereoWidthAmount.coerceIn(0f, 1f)
         val smartStereoActive = target.smartStereoEnabled && target.isHeadphoneProfile && clampedStereoWidth > 0.01f
 
@@ -550,6 +599,8 @@ class AudioDspManager {
                 isMomentaryBypassed = isMomentaryBypassFlag,
                 appliedBandsDb = currentBands.toList(),
                 inputGainDb = currentInputGainDb,
+                preGainTrimDb = clampedPreGainTrim,
+                autoHeadroomTrimEnabled = target.autoHeadroomTrimEnabled,
                 balanceDb = currentBalanceDb,
                 activeAppGainOffsetDb = target.appGainOffsetDb,
                 smartStereoActive = smartStereoActive,
@@ -558,9 +609,11 @@ class AudioDspManager {
                 mbcLowBandActive = mbcActive,
                 mbcLowThresholdDb = mbcThreshold,
                 mbcLowRatio = mbcRatio,
+                mbcLowPostGainDb = currentMbcPostGainDb,
                 subsonicFilter25HzActive = target.subsonicFilter25HzEnabled,
                 highPassSubsonicActive = target.hardwareProfile?.highPassCut31Hz == true,
                 limiterThresholdDb = LIMITER_THRESHOLD_DB,
+                limiterCeilingDb = LIMITER_THRESHOLD_DB,
                 limiterRatio = LIMITER_RATIO,
                 loudnessBoostDb = effectiveLoudnessDisplay,
                 volumePercent = target.volumePercent,
@@ -638,6 +691,8 @@ class AudioDspManager {
                     isMomentaryBypassed = isMomentaryBypassFlag,
                     appliedBandsDb = interpBands.toList(),
                     inputGainDb = interpInputGain,
+                    preGainTrimDb = clampedPreGainTrim,
+                    autoHeadroomTrimEnabled = target.autoHeadroomTrimEnabled,
                     balanceDb = targetBalanceDb,
                     activeAppGainOffsetDb = target.appGainOffsetDb,
                     smartStereoActive = smartStereoActive,
@@ -646,9 +701,11 @@ class AudioDspManager {
                     mbcLowBandActive = mbcActive,
                     mbcLowThresholdDb = mbcThreshold,
                     mbcLowRatio = mbcRatio,
+                    mbcLowPostGainDb = interpMbcGain,
                     subsonicFilter25HzActive = target.subsonicFilter25HzEnabled,
                     highPassSubsonicActive = target.hardwareProfile?.highPassCut31Hz == true,
                     limiterThresholdDb = LIMITER_THRESHOLD_DB,
+                    limiterCeilingDb = LIMITER_THRESHOLD_DB,
                     limiterRatio = LIMITER_RATIO,
                     loudnessBoostDb = effectiveLoudnessDisplay,
                     volumePercent = target.volumePercent,
@@ -914,9 +971,50 @@ class AudioDspManager {
         const val BALANCE_MIN_DB: Float = -3.0f
         const val BALANCE_MAX_DB: Float = 3.0f
         const val BALANCE_STEP_DB: Float = 0.2f
+        const val PRE_GAIN_TRIM_MIN_DB: Float = -6.0f
+        const val PRE_GAIN_TRIM_MAX_DB: Float = 0.0f
+        const val PRE_GAIN_TRIM_STEP_DB: Float = 0.5f
 
         fun computeDynamicPreAmpDb(maxPositiveGainDb: Float): Float =
             -max(0f, maxPositiveGainDb * 0.65f)
+
+        fun computeMbcLowPostGainDb(mbcActive: Boolean, extraBassDb: Float): Float =
+            if (mbcActive) (1.2f + extraBassDb * 0.25f).coerceIn(0f, 4.0f) else 0f
+
+        fun snapPreGainTrimDb(value: Float): Float {
+            val clamped = value.coerceIn(PRE_GAIN_TRIM_MIN_DB, PRE_GAIN_TRIM_MAX_DB)
+            val steps = kotlin.math.round(clamped / PRE_GAIN_TRIM_STEP_DB).toInt()
+            val snapped = steps * PRE_GAIN_TRIM_STEP_DB
+            return if (kotlin.math.abs(snapped) < 0.05f) 0f else snapped
+        }
+
+        /**
+         * Computes effective master Pre-Amp / Headroom inputGain before PreEq -> MBC -> Limiter.
+         * Integrates:
+         * - Proportional dynamic pre-amp (-0.65 * maxPositiveGain)
+         * - Optional Auto-Trim headroom absorbing MBC <120 Hz post-gain + strong bass boosts (> +6 dB)
+         * - Profile/preset [preAmpOffsetDb] + configurable negative [preGainTrimDb] + [appGainOffsetDb]
+         */
+        fun computeEffectiveInputGainDb(
+            maxPositiveGainDb: Float,
+            mbcLowPostGainDb: Float = 0f,
+            preAmpOffsetDb: Float = 0f,
+            preGainTrimDb: Float = 0f,
+            appGainOffsetDb: Float = 0f,
+            autoHeadroomTrimEnabled: Boolean = true
+        ): Float {
+            val dynamicPreAmp = computeDynamicPreAmpDb(maxPositiveGainDb)
+            val autoTrimDb = if (autoHeadroomTrimEnabled) {
+                val mbcTrim = mbcLowPostGainDb.coerceAtLeast(0f) * 0.55f
+                val heavyBoostTrim = (maxPositiveGainDb - 6.0f).coerceAtLeast(0f) * 0.35f
+                -(mbcTrim + heavyBoostTrim)
+            } else {
+                0f
+            }
+            val clampedTrim = snapPreGainTrimDb(preGainTrimDb)
+            return (dynamicPreAmp + autoTrimDb + preAmpOffsetDb + clampedTrim + appGainOffsetDb)
+                .coerceIn(-16.0f, 4.0f)
+        }
 
         fun applyLoudnessToBand(rawBeforeLoudnessDb: Float, loudnessContributionDb: Float): Float {
             if (loudnessContributionDb == 0f) return rawBeforeLoudnessDb

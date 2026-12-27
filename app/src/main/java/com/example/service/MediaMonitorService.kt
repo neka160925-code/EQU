@@ -100,7 +100,10 @@ data class LiveEngineState(
     val isBatteryCharging: Boolean = false,
     val isSmartBatteryEcoActive: Boolean = false,
     val lastRestoredBtVolumeNote: String? = null,
-    val recentHybridAnalyses: List<RecentHybridTrackAnalysis> = emptyList()
+    val recentHybridAnalyses: List<RecentHybridTrackAnalysis> = emptyList(),
+    val preGainTrimDb: Float = 0f,
+    val autoHeadroomTrimEnabled: Boolean = true,
+    val showLimiterDebugDiagnostics: Boolean = false
 )
 
 data class RecentHybridTrackAnalysis(
@@ -543,7 +546,11 @@ object BassAiEngineHub {
                     appliedBandsDb = telemetry.appliedBandsDb,
                     inputGainDb = telemetry.inputGainDb,
                     limiterEnabled = latestSettings.limiterEnabled,
-                    dspEffectiveOn = telemetry.isEnabled && !telemetry.isMomentaryBypassed
+                    dspEffectiveOn = telemetry.isEnabled && !telemetry.isMomentaryBypassed,
+                    mbcLowPostGainDb = telemetry.mbcLowPostGainDb,
+                    limiterThresholdDb = telemetry.limiterCeilingDb,
+                    limiterRatio = telemetry.limiterRatio,
+                    isMomentaryBypassed = telemetry.isMomentaryBypassed
                 )
             }
         }
@@ -1623,7 +1630,43 @@ object BassAiEngineHub {
     fun setMomentaryBypass(bypassed: Boolean) {
         dspManager.setMomentaryBypass(bypassed)
         if (initialized) {
+            val telemetry = dspManager.telemetry.value
+            visualizerEngine.updateDspContext(
+                appliedBandsDb = telemetry.appliedBandsDb,
+                inputGainDb = telemetry.inputGainDb,
+                limiterEnabled = latestSettings.limiterEnabled,
+                dspEffectiveOn = telemetry.isEnabled && !bypassed,
+                mbcLowPostGainDb = telemetry.mbcLowPostGainDb,
+                limiterThresholdDb = telemetry.limiterCeilingDb,
+                limiterRatio = telemetry.limiterRatio,
+                isMomentaryBypassed = bypassed
+            )
             BassAiQuickTileService.requestTileUpdate(appContext)
+        }
+    }
+
+    fun setLimiterDebugDiagnosticsEnabled(enabled: Boolean) {
+        _liveState.value = _liveState.value.copy(showLimiterDebugDiagnostics = enabled)
+    }
+
+    fun updatePreGainTrimLive(preGainTrimDb: Float) {
+        val snapped = AudioDspManager.snapPreGainTrimDb(preGainTrimDb)
+        _liveState.value = _liveState.value.copy(preGainTrimDb = snapped)
+        if (initialized) {
+            dspManager.updatePreGainTrimFast(
+                preGainTrimDb = snapped,
+                autoHeadroomTrimEnabled = _liveState.value.autoHeadroomTrimEnabled
+            )
+        }
+    }
+
+    fun setAutoHeadroomTrimEnabled(enabled: Boolean) {
+        _liveState.value = _liveState.value.copy(autoHeadroomTrimEnabled = enabled)
+        if (initialized) {
+            dspManager.updatePreGainTrimFast(
+                preGainTrimDb = _liveState.value.preGainTrimDb,
+                autoHeadroomTrimEnabled = enabled
+            )
         }
     }
 
@@ -1849,7 +1892,9 @@ object BassAiEngineHub {
             loudnessBoost31HzDb = loudness31,
             loudnessBoost62HzDb = loudness62,
             volumePercent = latestLoudness.volumePercent,
-            balanceDb = activeBalanceDb
+            balanceDb = activeBalanceDb,
+            preGainTrimDb = state.preGainTrimDb,
+            autoHeadroomTrimEnabled = state.autoHeadroomTrimEnabled
         )
     }
 

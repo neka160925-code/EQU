@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Lock
@@ -35,6 +37,8 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -81,9 +85,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.model.EQ_FREQUENCY_LABELS
+import com.example.dsp.AudioDspManager
 import com.example.dsp.DspTelemetry
 import com.example.dsp.LimiterLedZone
 import com.example.dsp.SpectrumMeterState
+import com.example.service.BassAiEngineHub
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
@@ -599,10 +605,17 @@ fun EqResponseCurveCanvas(
 /**
  * Isolated 16-segment Limiter GR LED Canvas: reads deferred [spectrumStateProvider] exclusively
  * inside [Canvas.onDraw] with [Modifier.graphicsLayer] so LED updates never trigger recomposition.
+ *
+ * Scale: 0.0 dB .. 8.0 dB (0.5 dB per LED):
+ * - Segments 0..5  (0.0 .. 3.0 dB): Safe / gentle control (green)
+ * - Segments 6..11 (3.0 .. 6.0 dB): Active limiting without saturation (amber/orange)
+ * - Segments 12..15 (> 6.0 dB):     Sustained saturation zone (red)
+ * - Bypassed: 0 active LEDs & no peak-hold immediately.
  */
 @Composable
 private fun LimiterLedSegmentsCanvas(
     spectrumStateProvider: () -> SpectrumMeterState,
+    isBypassed: Boolean,
     safeColor: Color,
     warnColor: Color,
     clipColor: Color,
@@ -616,18 +629,19 @@ private fun LimiterLedSegmentsCanvas(
             .graphicsLayer {}
     ) {
         val snapshot = spectrumStateProvider()
+        val effectiveBypassed = isBypassed || snapshot.isBypassed
         val segments = 16
         val gapPx = 3.dp.toPx()
         val segW = (size.width - gapPx * (segments - 1)) / segments
-        val grNorm = (snapshot.gainReductionDb / 8f).coerceIn(0f, 1f)
-        val peakNorm = (snapshot.peakHoldGrDb / 8f).coerceIn(0f, 1f)
+        val grNorm = if (effectiveBypassed) 0f else (snapshot.gainReductionDb / 8f).coerceIn(0f, 1f)
+        val peakNorm = if (effectiveBypassed) 0f else (snapshot.peakHoldGrDb / 8f).coerceIn(0f, 1f)
         val activeCount = (grNorm * segments).toInt()
         val peakIndex = ((peakNorm * segments).toInt() - 1).coerceIn(-1, segments - 1)
         val corner = CornerRadius(3.dp.toPx(), 3.dp.toPx())
 
         for (i in 0 until segments) {
             val segColor = when {
-                i < 7 -> safeColor
+                i < 6 -> safeColor
                 i < 12 -> warnColor
                 else -> clipColor
             }
@@ -651,24 +665,76 @@ private fun LimiterLedSegmentsCanvas(
 @Composable
 private fun LimiterGrReadoutText(
     spectrumState: State<SpectrumMeterState>,
+    isBypassed: Boolean,
     statusColor: Color
 ) {
-    val grTenths by remember {
+    val grTenths by remember(isBypassed) {
         derivedStateOf {
             val s = spectrumState.value
-            if (s.isVisualizerActive) (s.gainReductionDb * 10f).toInt().coerceAtLeast(0) else -1
+            if (isBypassed || s.isBypassed || !s.isVisualizerActive) {
+                0
+            } else {
+                (s.gainReductionDb * 10f).toInt().coerceAtLeast(0)
+            }
         }
     }
     Text(
-        text = if (grTenths >= 0) {
+        text = if (grTenths > 0) {
             String.format(Locale.US, "GR -%.1f dB", grTenths / 10f)
         } else {
             "GR 0.0 dB"
         },
         style = MaterialTheme.typography.labelMedium,
         fontWeight = FontWeight.Bold,
-        color = statusColor
+        color = statusColor,
+        modifier = Modifier.testTag("limiter_gr_readout_text")
     )
+}
+
+@Composable
+private fun LimiterDebugDiagnosticsLine(
+    spectrumState: State<SpectrumMeterState>,
+    telemetry: DspTelemetry
+) {
+    val diagText by remember(telemetry.isMomentaryBypassed, telemetry.isEnabled, telemetry.limiterCeilingDb, telemetry.inputGainDb) {
+        derivedStateOf {
+            val s = spectrumState.value
+            val effectiveBypass = telemetry.isMomentaryBypassed || !telemetry.isEnabled || s.isBypassed
+            val peakIn = if (s.isVisualizerActive) s.peakInDb else -60f
+            val ceiling = telemetry.limiterCeilingDb
+            val gr = if (effectiveBypass || !s.isVisualizerActive) 0f else s.gainReductionDb
+            val bypassLabel = when {
+                telemetry.isMomentaryBypassed -> "BYPASS"
+                !telemetry.isEnabled -> "DSP_OFF"
+                else -> "ON"
+            }
+            String.format(
+                Locale.US,
+                "peakIn %+.1f dB · ceil %.1f dB · gr -%.1f dB · pre %+.1f dB · %s",
+                peakIn,
+                ceiling,
+                gr,
+                telemetry.inputGainDb,
+                bypassLabel
+            )
+        }
+    }
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("limiter_debug_diagnostics_line")
+    ) {
+        Text(
+            text = diagText,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+        )
+    }
 }
 
 /**
@@ -680,13 +746,19 @@ fun LimiterGainReductionLedBar(
     spectrumFlow: StateFlow<SpectrumMeterState>,
     limiterEnabled: Boolean,
     onRequestAudioPermission: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    telemetry: DspTelemetry = DspTelemetry()
 ) {
     val spectrumState = spectrumFlow.collectAsStateWithLifecycle()
+    val liveEngineState by BassAiEngineHub.liveState.collectAsStateWithLifecycle()
     val hasAudioPermission by remember { derivedStateOf { spectrumState.value.hasAudioPermission } }
     val isVisualizerActive by remember { derivedStateOf { spectrumState.value.isVisualizerActive } }
     val isBatteryEcoPaused by remember { derivedStateOf { spectrumState.value.isBatteryEcoPaused } }
     val limiterZone by remember { derivedStateOf { spectrumState.value.limiterZone } }
+    val spectrumBypassed by remember { derivedStateOf { spectrumState.value.isBypassed } }
+
+    val effectiveBypassed = telemetry.isMomentaryBypassed || !telemetry.isEnabled || spectrumBypassed
+    val showDebug = liveEngineState.showLimiterDebugDiagnostics
 
     val safeColor = MaterialTheme.colorScheme.primary
     val warnColor = MaterialTheme.colorScheme.tertiary
@@ -696,6 +768,7 @@ fun LimiterGainReductionLedBar(
 
     val statusColor by animateColorAsState(
         targetValue = when {
+            effectiveBypassed -> mutedColor
             isBatteryEcoPaused -> safeColor
             !hasAudioPermission || !isVisualizerActive -> mutedColor
             limiterZone == LimiterLedZone.CLIP_WARNING -> clipColor
@@ -707,15 +780,19 @@ fun LimiterGainReductionLedBar(
     )
 
     val statusLabel = when {
+        telemetry.isMomentaryBypassed -> "A/B BYPASS · 0 dB"
+        !telemetry.isEnabled -> "DSP APAGADO"
         isBatteryEcoPaused -> "🌿 AHORRO <20% · SOLO DSP"
         !hasAudioPermission -> "REQUIERE PERMISO"
         !isVisualizerActive -> "SIN SEÑAL"
         limiterZone == LimiterLedZone.CLIP_WARNING ->
-            if (limiterEnabled) "PICO ALTO · LIMITANDO" else "¡CERCA DE SATURACIÓN!"
-        limiterZone == LimiterLedZone.LIMITING -> "LIMITADOR ACTIVO"
+            if (limiterEnabled) "SATURACIÓN · >6 dB" else "¡CLIPPING REAL!"
+        limiterZone == LimiterLedZone.LIMITING -> "LIMITANDO"
         limiterZone == LimiterLedZone.SAFE -> "SEÑAL LIMPIA"
         else -> "EN ESPERA"
     }
+
+    val isSustainedClip = !effectiveBypassed && limiterZone == LimiterLedZone.CLIP_WARNING
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
@@ -724,7 +801,7 @@ fun LimiterGainReductionLedBar(
             .fillMaxWidth()
             .border(
                 width = 1.dp,
-                color = if (limiterZone == LimiterLedZone.CLIP_WARNING) {
+                color = if (isSustainedClip) {
                     clipColor.copy(alpha = 0.75f)
                 } else {
                     statusColor.copy(alpha = 0.35f)
@@ -753,7 +830,8 @@ fun LimiterGainReductionLedBar(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
                     Box(
                         modifier = Modifier
@@ -765,7 +843,8 @@ fun LimiterGainReductionLedBar(
                         text = "LIMITADOR GR",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1
                     )
                     Surface(
                         color = statusColor.copy(alpha = 0.16f),
@@ -776,19 +855,39 @@ fun LimiterGainReductionLedBar(
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
                             color = statusColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
                 }
 
-                LimiterGrReadoutText(
-                    spectrumState = spectrumState,
-                    statusColor = statusColor
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    LimiterGrReadoutText(
+                        spectrumState = spectrumState,
+                        isBypassed = effectiveBypassed,
+                        statusColor = statusColor
+                    )
+                    IconButton(
+                        onClick = { BassAiEngineHub.setLimiterDebugDiagnosticsEnabled(!showDebug) },
+                        modifier = Modifier.testTag("limiter_debug_toggle_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BugReport,
+                            contentDescription = "Mostrar diagnóstico y ajuste Pre-Gain del limitador",
+                            tint = if (showDebug) MaterialTheme.colorScheme.secondary else mutedColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
             }
 
             LimiterLedSegmentsCanvas(
                 spectrumStateProvider = { spectrumState.value },
+                isBypassed = effectiveBypassed,
                 safeColor = safeColor,
                 warnColor = warnColor,
                 clipColor = clipColor,
@@ -820,6 +919,69 @@ fun LimiterGainReductionLedBar(
                     color = clipColor.copy(alpha = 0.9f),
                     fontWeight = FontWeight.Bold
                 )
+            }
+
+            AnimatedVisibility(visible = showDebug) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    LimiterDebugDiagnosticsLine(
+                        spectrumState = spectrumState,
+                        telemetry = telemetry
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilterChip(
+                            selected = liveEngineState.autoHeadroomTrimEnabled,
+                            onClick = {
+                                BassAiEngineHub.setAutoHeadroomTrimEnabled(!liveEngineState.autoHeadroomTrimEnabled)
+                            },
+                            label = {
+                                Text(
+                                    text = if (liveEngineState.autoHeadroomTrimEnabled) {
+                                        "Auto-Trim Headroom: ON"
+                                    } else {
+                                        "Auto-Trim Headroom: OFF"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.secondary
+                            ),
+                            modifier = Modifier.testTag("auto_headroom_trim_chip")
+                        )
+
+                        Text(
+                            text = String.format(Locale.US, "Pre-Gain %.1f dB", liveEngineState.preGainTrimDb),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+
+                    Slider(
+                        value = liveEngineState.preGainTrimDb,
+                        onValueChange = { raw ->
+                            BassAiEngineHub.updatePreGainTrimLive(raw)
+                        },
+                        valueRange = AudioDspManager.PRE_GAIN_TRIM_MIN_DB..AudioDspManager.PRE_GAIN_TRIM_MAX_DB,
+                        steps = 11,
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.secondary,
+                            activeTrackColor = MaterialTheme.colorScheme.secondary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("pre_gain_trim_slider")
+                    )
+                }
             }
         }
     }
@@ -1335,7 +1497,8 @@ fun TenBandEqualizerDeck(
             LimiterGainReductionLedBar(
                 spectrumFlow = spectrumFlow,
                 limiterEnabled = limiterEnabled,
-                onRequestAudioPermission = onRequestAudioPermission
+                onRequestAudioPermission = onRequestAudioPermission,
+                telemetry = telemetry
             )
 
             val quickResetHaptic = LocalHapticFeedback.current
